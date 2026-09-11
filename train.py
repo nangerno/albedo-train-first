@@ -11,16 +11,18 @@ Eval is a 12/16-turn coding-agent duel. Prefixes are cut by the eval sampler
 so the edit is already in the prefix). Score is a yes-rate against a
 milestone checklist. Looped or unformatted trajectories are scored 0.
 
-This script does GRPO with rewards that match that rubric, LoRA that does not
-touch the vision tower or all 256 experts, and an export path that pins
-genesis metadata so `albedo check-model` can pass.
+This script does GRPO. Reward is a **multi-turn rollout** (replay the dataset's
+next observations, generate `--train-horizon` turns) so loop/verify/submit
+are scored on a trajectory, not one bash. Gradients still flow through turn 1
+(stock GRPO). A local proxy eval runs at step 100 (not the GLM checklist).
 
     pip install 'trl>=0.24' peft bitsandbytes accelerate datasets transformers vllm
 
     python train.py --self-test
     python train.py --dry-run --num-prompts 256
-    accelerate launch --num_processes 8 train.py --base <king-or-genesis> --out ./run
-    python train.py --export ./run/checkpoint-400 ./submit --base <base>
+    accelerate launch --num_processes 8 train.py --base <king> --out ./run --vllm-tp 8 --vllm-mem 0.40
+    python train.py --local-eval ./run/checkpoint-100 --base <king> --data <shards>
+    python train.py --export ./run/checkpoint-100 ./submit --base <base>
 """
 
 from __future__ import annotations
@@ -33,14 +35,15 @@ import random
 import re
 import shutil
 import struct
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 # ── Albedo constants (must stay in sync with albedo-base) ───────────────────
 
-GENESIS_REPO = "dendriteholdings/albedo-qwen3.6-35b-king-genesis"
-GENESIS_REVISION = "d7934c55d650e3a73de3081c11ad2c864009f4b7"
+GENESIS_REPO = "dendriteholdings/albedo-qwen3.6-35b-king-CXXV"
+GENESIS_REVISION = "35281e539b1989695420ca69efb016b0a253a2e0"
 GENESIS_SHA256 = {
     "config.json": "93a4693fa9d8392fbfccd4b3c9873f4bfdcb14fdede978b123d07d19675efe99",
     "generation_config.json": "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e",
@@ -182,7 +185,13 @@ SOURCES = {
         ],
         "language": "rust",
     },
-    "open-swe-traces": {"repos": ["nvidia/Open-SWE-Traces"], "language": "python", "family": "pr"},
+    "open-swe-traces": {
+        "repos": ["nvidia/Open-SWE-Traces"],
+        "name": "v1.1",
+        "splits": ("openhands", "sweagent"),
+        "language": "python",
+        "family": "pr",
+    },
     "swe-hero": {
         "repos": ["nvidia/SWE-Hero-openhands-trajectories"],
         "language": "python",
@@ -679,12 +688,21 @@ def _row_to_sample(row: dict, *, source: str, idx: int) -> dict | None:
     prefix, submit = apply_submit(prefix, f"{source}:{iid}:{turn_idx}")
     phase = prefix_phase(prefix)
     language = str(row.get("language") or spec.get("language") or "python")
+    future_obs: list[str] = []
+    for message in messages[src_i + 1 :]:
+        if message.get("role") == "user" and (message.get("content") or "").strip():
+            future_obs.append(message["content"])
+        if len(future_obs) >= 7:
+            break
+    gold_tail = [messages[i]["content"] for i in assistant_idx[turn_idx : turn_idx + 8]]
     return {
         "prompt": prefix,
         "gold_command": gold_cmd,
         "phase": phase,
         "prior_commands": json.dumps(prior),
         "submit_command": submit,
+        "future_obs": json.dumps(future_obs),
+        "gold_tail": json.dumps(gold_tail),
         "source": source,
         "instance_id": iid,
         "family": str(row.get("family") or spec.get("family") or _family(iid)),
@@ -737,7 +755,39 @@ def _stratified_select(samples: list[dict], n: int, seed: int) -> list[dict]:
     return out[:n]
 
 
+def _prompt_cache_path(args: argparse.Namespace) -> Path:
+    return Path(args.out) / "prompts.v2.json"
+
+
+def _rank() -> int:
+    return int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
+
+
 def load_prompts(args: argparse.Namespace) -> list[dict]:
+    cache = _prompt_cache_path(args)
+    if cache.exists():
+        print(f"loading prompts from {cache}", flush=True)
+        return json.loads(cache.read_text())
+
+    rank = _rank()
+    if rank != 0:
+        print(f"rank {rank}: waiting for {cache}", flush=True)
+        for _ in range(7200):
+            if cache.exists():
+                return json.loads(cache.read_text())
+            time.sleep(1)
+        raise SystemExit(f"timed out waiting for prompt cache {cache}")
+
+    samples = _collect_prompts(args)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(samples))
+    tmp.replace(cache)
+    print(f"wrote prompt cache {cache} ({len(samples)})", flush=True)
+    return samples
+
+
+def _collect_prompts(args: argparse.Namespace) -> list[dict]:
     samples: list[dict] = []
     seen: set[str] = set()
     oversample = max(args.num_prompts * 4, args.num_prompts + 256)
@@ -801,15 +851,24 @@ def load_prompts(args: argparse.Namespace) -> list[dict]:
         for repo in spec["repos"]:
             if remaining <= 0:
                 break
-            print(f"streaming {repo} ({source})", flush=True)
-            try:
-                ds = load_dataset(repo, split="train", streaming=True)
-            except Exception as exc:
-                print(f"  skip {repo}: {exc}", flush=True)
-                continue
-            before = len(samples)
-            take(source, ds.take(max(remaining * 8, 500)), remaining)
-            remaining -= len(samples) - before
+            name = spec.get("name")
+            splits = spec.get("splits") or (spec.get("split") or "train",)
+            for split in splits:
+                if remaining <= 0:
+                    break
+                print(f"streaming {repo} {name or ''}/{split} ({source})", flush=True)
+                try:
+                    ds = (
+                        load_dataset(repo, name, split=split, streaming=True)
+                        if name
+                        else load_dataset(repo, split=split, streaming=True)
+                    )
+                except Exception as exc:
+                    print(f"  skip {repo} {split}: {exc}", flush=True)
+                    continue
+                before = len(samples)
+                take(source, ds.take(max(remaining * 8, 500)), remaining)
+                remaining -= len(samples) - before
     if not samples:
         raise SystemExit("no prompts loaded — pass --data <prepared-shards> or check HF access")
     chosen = _stratified_select(samples, args.num_prompts, args.seed)
@@ -822,7 +881,13 @@ def load_prompts(args: argparse.Namespace) -> list[dict]:
     return chosen
 
 
-# ── rewards (summed by GRPO; each ~[0, 1] with a few penalties) ─────────────
+# ── multi-turn rollout (reward-only; GRPO logprobs stay on turn 1) ─────────
+
+GENERATE_MANY = None  # set in train(): list[list[dict]] -> list[str]
+TRAIN_HORIZON = 1
+_ROLL_KEY: int | None = None
+_ROLL_TURNS: list[list[str]] = []
+
 
 def _priors(raw: str) -> list[str]:
     parsed = _json(raw)
@@ -831,62 +896,249 @@ def _priors(raw: str) -> list[str]:
     return []
 
 
-def format_reward(completions, **kwargs) -> list[float]:
-    """Eval retries then abandons unusable turns (no bash / unclosed think / truncated)."""
-    out = []
-    for completion in completions:
-        text = _completion_text(completion)
-        if not think_closed(text):
-            out.append(0.0)
-            continue
-        if not _ACTION_RE.search(text):
-            out.append(0.0)
-            continue
-        cmds = action_blocks(text)
-        if not cmds:
-            out.append(0.0)
-            continue
-        # Format feedback at eval asks for EXACTLY ONE bash action.
-        out.append(1.0 if len(cmds) == 1 else 0.2)
+def _obs_list(raw: Any) -> list[str]:
+    parsed = _json(raw)
+    if isinstance(parsed, list):
+        return [str(x) for x in parsed if str(x).strip()]
+    return []
+
+
+def _format_score(text: str) -> float:
+    if not think_closed(text):
+        return 0.0
+    if not _ACTION_RE.search(text):
+        return 0.0
+    cmds = action_blocks(text)
+    if not cmds:
+        return 0.0
+    return 1.0 if len(cmds) == 1 else 0.2
+
+
+def _cmds_looped(hist: list[str]) -> bool:
+    work = [c for c in hist if c and not asked_submit(c)]
+    if not work:
+        return False
+    dup = 1 - len(set(work)) / len(work)
+    run = max_run = 1
+    for a, b in zip(work, work[1:]):
+        run = run + 1 if a == b else 1
+        max_run = max(max_run, run)
+    return dup >= DUP_CMD_THRESHOLD or max_run >= MAX_RUN_THRESHOLD
+
+
+def score_trajectory(
+    turns: list[str],
+    *,
+    phase: str,
+    prior: list[str],
+    gold_cmd: str,
+    submit_cmd: str,
+) -> dict[str, Any]:
+    """Local proxy of the SN97 yes-rate. Looped or unformatted → 0, like eval."""
+    zero = {
+        "total": 0.0,
+        "format": 0.0,
+        "loop": 0.0,
+        "explore": 0.0,
+        "claims": 0.0,
+        "verify": 0.0,
+        "action": 0.0,
+        "submit": 0.0,
+        "gold": 0.0,
+        "turns": len(turns or []),
+        "looped": True,
+    }
+    if not turns:
+        return zero
+    formats = [_format_score(t) for t in turns]
+    format_s = sum(formats) / len(formats)
+    cmds = [first_command(t) for t in turns]
+    hist = [c for c in [*prior, *cmds] if c]
+    looped = _cmds_looped(hist)
+    loop_s = 0.0 if looped else 1.0
+    has_verify = any(VERIFY_RE.search(c or "") for c in cmds)
+    has_edit = any(EDIT_RE.search(c or "") or SEARCH_REPLACE_RE.search(t or "") for t, c in zip(turns, cmds))
+    has_explore = any(EXPLORE_RE.search(c or "") for c in cmds)
+    targeted = any(bool(EXPLORE_RE.search(c or "") and _PATH_RE.search(c or "")) for c in cmds)
+    submitted = any(asked_submit(c or "") or ANY_MARKER_RE.search(c or "") for c in cmds)
+    exact_submit = bool(submit_cmd) and any(c == _norm(submit_cmd) for c in cmds if c)
+    early_submit = phase == "cold" and any(asked_submit(c or "") for c in cmds[:2])
+    explore_s = 1.0 if targeted else (0.6 if has_explore else 0.0)
+    paths = {p for c in cmds for p in _PATH_RE.findall(c or "")}
+    claims_s = min(1.0, len(paths) / 3)
+    action_s = 1.0 if has_edit else 0.0
+    verify_s = 1.0 if has_verify else (0.35 if has_edit else 0.0)
+    if phase == "at_edit":
+        submit_s = 1.0 if exact_submit else (0.3 if has_verify else 0.0)
+    else:
+        submit_s = 0.0 if early_submit else (0.4 if exact_submit else 0.5)
+    gold_s = jaccard(cmds[0] if cmds else "", gold_cmd) if gold_cmd else 0.0
+    total = 0.59 * explore_s + 0.17 * claims_s + 0.15 * verify_s + 0.09 * action_s
+    if looped or format_s < 0.15:
+        total = 0.0
+        looped = True
+    return {
+        "total": total,
+        "format": format_s,
+        "loop": loop_s,
+        "explore": explore_s,
+        "claims": claims_s,
+        "verify": verify_s,
+        "action": action_s,
+        "submit": submit_s,
+        "gold": gold_s,
+        "turns": len(turns),
+        "looped": looped,
+        "submitted": submitted,
+    }
+
+
+def _mean(xs: list[float]) -> float:
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def summarize_scores(scores: list[dict]) -> dict[str, float]:
+    keys = ("total", "format", "loop", "explore", "claims", "verify", "action", "submit", "gold")
+    out = {k: _mean([float(s[k]) for s in scores]) for k in keys}
+    out["n"] = float(len(scores))
+    out["looped_frac"] = _mean([1.0 if s.get("looped") else 0.0 for s in scores])
+    out["mean_turns"] = _mean([float(s.get("turns") or 0) for s in scores])
     return out
 
 
-def loop_reward(completions, prior_commands=None, **kwargs) -> list[float]:
+def format_eval_report(
+    *,
+    step: str | int,
+    n: int,
+    horizon: int,
+    trained: dict[str, float],
+    gold: dict[str, float],
+    looper: dict[str, float],
+    by_phase: dict[str, list[dict]] | None = None,
+) -> str:
+    lines = [
+        f"=== local multi-turn proxy @ step {step}  n={n} horizon={horizon} ===",
+        "  (proxy yes-rate, not SN97 GLM checklist; looped/unformatted → 0)",
+        (
+            f"  trained  {trained['total']:.4f}  format={trained['format']:.2f} "
+            f"loop={trained['loop']:.2f} explore={trained['explore']:.2f} "
+            f"claims={trained['claims']:.2f} verify={trained['verify']:.2f} "
+            f"action={trained['action']:.2f}  turns={trained.get('mean_turns', 0):.1f}"
+        ),
+        f"  gold     {gold['total']:.4f}  (dataset remaining turns, teacher ceiling)",
+        f"  looper   {looper['total']:.4f}  (repeat first gold cmd)",
+    ]
+    if by_phase:
+        bits = "  ".join(
+            f"{ph}={summarize_scores(ss)['total']:.3f}" for ph, ss in sorted(by_phase.items()) if ss
+        )
+        lines.append(f"  by phase {bits}")
+    return "\n".join(lines)
+
+
+def _loop_turns(cmd: str, n: int) -> list[str]:
+    cmd = cmd or "ls"
+    body = f"<think>\nlook around\n</think>\n\n```bash\n{cmd}\n```"
+    return [body] * n
+
+
+def _batch_turns(completions, prompts=None, future_obs=None, **_kwargs) -> list[list[str]]:
+    """Turn-1 GRPO completions, plus extra on-policy turns when GENERATE_MANY is set."""
+    global _ROLL_KEY, _ROLL_TURNS
+    key = id(completions)
+    if _ROLL_KEY == key and len(_ROLL_TURNS) == len(completions):
+        return _ROLL_TURNS
+    n = len(completions)
+    t1 = [_completion_text(c) for c in completions]
+    turns: list[list[str]] = [[t] for t in t1]
+    horizon = TRAIN_HORIZON
+    if GENERATE_MANY is None or horizon <= 1:
+        _ROLL_KEY, _ROLL_TURNS = key, turns
+        return turns
+
+    def prompt_i(i: int) -> list[dict]:
+        if prompts is None or i >= len(prompts):
+            return []
+        p = prompts[i]
+        return [dict(m) for m in p] if isinstance(p, list) else []
+
+    messages = []
+    for i in range(n):
+        msgs = prompt_i(i)
+        msgs.append({"role": "assistant", "content": t1[i]})
+        messages.append(msgs)
+    active = list(range(n))
+    for step in range(1, horizon):
+        still: list[int] = []
+        req: list[list[dict]] = []
+        for i in active:
+            obs = _obs_list(_col(future_obs, i, "[]"))
+            if step - 1 >= len(obs):
+                continue
+            last = turns[i][-1]
+            if asked_submit(first_command(last)):
+                continue
+            if not think_closed(last) or not action_blocks(last):
+                continue
+            messages[i].append({"role": "user", "content": str(obs[step - 1])})
+            still.append(i)
+            req.append(messages[i])
+        if not still:
+            break
+        try:
+            gens = GENERATE_MANY(req)
+        except Exception as exc:
+            print(f"multi-turn rollout failed at t={step}: {exc}", flush=True)
+            break
+        if not gens or len(gens) != len(still):
+            break
+        for i, gen in zip(still, gens):
+            turns[i].append(gen or "")
+            messages[i].append({"role": "assistant", "content": gen or ""})
+        active = still
+    _ROLL_KEY, _ROLL_TURNS = key, turns
+    return turns
+
+
+def format_reward(completions, prompts=None, future_obs=None, **kwargs) -> list[float]:
+    """Eval retries then abandons unusable turns (no bash / unclosed think / truncated)."""
+    turns_b = _batch_turns(completions, prompts=prompts, future_obs=future_obs, **kwargs)
+    return [(_mean([_format_score(t) for t in turns]) if turns else 0.0) for turns in turns_b]
+
+
+def loop_reward(completions, prior_commands=None, prompts=None, future_obs=None, **kwargs) -> list[float]:
     """Eval scores a looped trajectory 0 (dup-cmd ≥ 0.61 or 5× consecutive). Submit cmds ignored."""
+    turns_b = _batch_turns(completions, prompts=prompts, future_obs=future_obs, **kwargs)
     out = []
-    for i, completion in enumerate(completions):
-        cmd = first_command(_completion_text(completion))
+    for i, turns in enumerate(turns_b):
+        cmds = [first_command(t) for t in turns if first_command(t)]
         prior = [c for c in _priors(_col(prior_commands, i, "[]")) if not asked_submit(c)]
-        if not cmd:
+        if not cmds:
             out.append(0.0)
             continue
-        if asked_submit(cmd):
+        work = [c for c in cmds if not asked_submit(c)]
+        if not work:
             out.append(0.6)
             continue
-        if prior and cmd == prior[-1]:
+        if prior and work[0] == prior[-1] and len(work) == 1:
             out.append(-0.5)
             continue
-        hist = prior + [cmd]
-        dup = 1 - len(set(hist)) / len(hist)
-        run = 1
-        max_run = 1
-        for a, b in zip(hist, hist[1:]):
-            run = run + 1 if a == b else 1
-            max_run = max(max_run, run)
-        if dup >= DUP_CMD_THRESHOLD or max_run >= MAX_RUN_THRESHOLD:
+        hist = prior + work
+        if _cmds_looped(hist):
             out.append(-1.0)
-        elif cmd in prior:
+        elif work[0] in prior:
             out.append(0.15)
         else:
             out.append(1.0)
     return out
 
 
-def phase_reward(completions, phase=None, **kwargs) -> list[float]:
+def phase_reward(completions, phase=None, prompts=None, future_obs=None, **kwargs) -> list[float]:
     """Phase is inferred from the PREFIX, matching eval: at_edit means the edit already happened."""
+    turns_b = _batch_turns(completions, prompts=prompts, future_obs=future_obs, **kwargs)
     out = []
-    for i, completion in enumerate(completions):
-        text = _completion_text(completion)
+    for i, turns in enumerate(turns_b):
+        text = turns[0] if turns else ""
         cmd = first_command(text)
         ph = _col(phase, i, "cold")
         if not cmd:
@@ -935,8 +1187,23 @@ def phase_reward(completions, phase=None, **kwargs) -> list[float]:
     return out
 
 
+def verify_traj_reward(completions, prompts=None, future_obs=None, **kwargs) -> list[float]:
+    """1 if any turn verifies; 0.4 if any edit happened; else 0. Missing on the 100-step 1-turn run."""
+    turns_b = _batch_turns(completions, prompts=prompts, future_obs=future_obs, **kwargs)
+    out = []
+    for turns in turns_b:
+        cmds = [first_command(t) for t in turns]
+        if any(VERIFY_RE.search(c or "") for c in cmds):
+            out.append(1.0)
+        elif any(EDIT_RE.search(c or "") or SEARCH_REPLACE_RE.search(t or "") for t, c in zip(turns, cmds)):
+            out.append(0.4)
+        else:
+            out.append(0.0)
+    return out
+
+
 def gold_reward(completions, gold_command=None, **kwargs) -> list[float]:
-    """Dense overlap with the gold next action. Soft: eval scores milestones, not one route."""
+    """Dense overlap with the gold next action (turn 1 only). Soft: eval scores milestones, not one route."""
     out = []
     for i, completion in enumerate(completions):
         cmd = first_command(_completion_text(completion))
@@ -953,19 +1220,20 @@ def gold_reward(completions, gold_command=None, **kwargs) -> list[float]:
     return out
 
 
-def submit_reward(completions, submit_command=None, phase=None, **kwargs) -> list[float]:
-    """Eval rewrites the submit marker; only the exact command counts."""
+def submit_reward(completions, submit_command=None, phase=None, prompts=None, future_obs=None, **kwargs) -> list[float]:
+    """Eval rewrites the submit marker; only the exact command counts. Scored on the full rollout."""
+    turns_b = _batch_turns(completions, prompts=prompts, future_obs=future_obs, **kwargs)
     out = []
-    for i, completion in enumerate(completions):
+    for i, turns in enumerate(turns_b):
         wanted = _col(submit_command, i)
-        cmd = first_command(_completion_text(completion))
+        cmds = [first_command(t) for t in turns]
         ph = _col(phase, i, "cold")
         if not wanted:
-            out.append(0.0 if ANY_MARKER_RE.search(cmd) else 0.05)
+            out.append(0.0 if any(ANY_MARKER_RE.search(c or "") for c in cmds) else 0.05)
             continue
-        if cmd == _norm(wanted):
+        if any(c == _norm(wanted) for c in cmds):
             out.append(1.0 if ph == "at_edit" else 0.2)
-        elif ANY_MARKER_RE.search(cmd):
+        elif any(ANY_MARKER_RE.search(c or "") for c in cmds):
             out.append(-0.3)
         else:
             out.append(0.0)
@@ -1025,18 +1293,40 @@ def judge_reward(completions, prompts=None, **kwargs) -> list[float]:
     return out
 
 
-REWARD_FUNCS = [format_reward, loop_reward, phase_reward, gold_reward, submit_reward]
+REWARD_FUNCS = [format_reward, loop_reward, phase_reward, verify_traj_reward, gold_reward, submit_reward]
 
 
 # ── model I/O ────────────────────────────────────────────────────────────────
 
-def pick_lora_targets(model, *, expert_stride: int = 8) -> list[str]:
-    """Attention + shared expert + every Nth routed expert. Skip vision — NOISED-COPY if embeds move more than MLP."""
+_LINEAR_ATTN_LEAVES = (".in_proj_qkv", ".in_proj_z", ".in_proj_b", ".in_proj_a", ".out_proj")
+_PACKED_EXPERT_LEAVES = (".experts.gate_up_proj", ".experts.down_proj")
+
+
+def pick_lora_targets(model, *, expert_stride: int = 8) -> tuple[list[str], list[str]]:
+    """Attention + shared expert + routed experts. Skip vision — NOISED-COPY if embeds move more than MLP.
+
+    Qwen3.6 stores the MoE router as ``Qwen3_5MoeTopKRouter`` (not Linear) and packs
+    all 256 experts into 3D ``nn.Parameter``s. PEFT wraps those via
+    ``target_parameters``; per-expert Linear names still work on older layouts.
+    30/40 layers are GatedDeltaNet (``linear_attn``), not ``self_attn``.
+    """
+    try:
+        import torch.nn as nn
+
+        lora_ok = (nn.Linear, nn.Embedding, nn.Conv2d, nn.Conv3d)
+    except ImportError:
+        lora_ok = ()
     attn, shared, experts, router = [], [], [], []
-    for name, _module in model.named_modules():
+    for name, module in model.named_modules():
         if _VISION_NAME.search(name):
             continue
+        # None: self-test stubs. Skip Qwen3_5MoeTopKRouter and depthwise Conv1d
+        # (groups=8192; PEFT requires rank % groups == 0).
+        if module is not None and not isinstance(module, lora_ok):
+            continue
         if "self_attn" in name and name.endswith((".q_proj", ".k_proj", ".v_proj", ".o_proj")):
+            attn.append(name)
+        elif "linear_attn" in name and name.endswith(_LINEAR_ATTN_LEAVES):
             attn.append(name)
         elif "shared_expert" in name and name.endswith((".gate_proj", ".up_proj", ".down_proj")):
             shared.append(name)
@@ -1046,16 +1336,26 @@ def pick_lora_targets(model, *, expert_stride: int = 8) -> list[str]:
                 experts.append(name)
         elif name.endswith(".mlp.gate") or name.endswith("shared_expert_gate"):
             router.append(name)
+
+    packed: list[str] = []
+    named_params = getattr(model, "named_parameters", None)
+    if callable(named_params):
+        for name, _param in named_params():
+            if _VISION_NAME.search(name):
+                continue
+            if name.endswith(_PACKED_EXPERT_LEAVES):
+                packed.append(name)
+
     targets = attn + shared + experts + router
-    if not targets:
+    if not targets and not packed:
         print("warning: no language_model LoRA modules matched; falling back to attn names", flush=True)
-        return ["q_proj", "k_proj", "v_proj", "o_proj"]
+        return ["q_proj", "k_proj", "v_proj", "o_proj"], []
     print(
         f"lora targets: attn={len(attn)} shared={len(shared)} experts={len(experts)} "
-        f"router={len(router)} stride={expert_stride}",
+        f"packed={len(packed)} router={len(router)} stride={expert_stride}",
         flush=True,
     )
-    return targets
+    return targets, packed
 
 
 def load_causal(path: str, *, qlora: bool, dtype):
@@ -1169,11 +1469,36 @@ def check_export(model_dir: Path) -> None:
     print(f"VALID {model_dir}  files={len(files)}  dtypes={sorted(dtypes)}", flush=True)
 
 
+def _patch_qwen35_moe_config() -> None:
+    """Qwen3.5 MoE stores vocab_size on text_config; PEFT/save still read config.vocab_size."""
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
+
+    if isinstance(getattr(Qwen3_5MoeConfig, "vocab_size", None), property):
+        return
+
+    def _get(self):
+        tc = getattr(self, "text_config", None)
+        if tc is None:
+            raise AttributeError("vocab_size")
+        return tc.vocab_size
+
+    def _set(self, value):
+        tc = getattr(self, "text_config", None)
+        if tc is None:
+            raise AttributeError("vocab_size")
+        tc.vocab_size = value
+
+    Qwen3_5MoeConfig.vocab_size = property(_get, _set)
+
+
 def export_checkpoint(adapter_dir: str, out_dir: str, base: str) -> None:
     import torch
     from peft import PeftModel
 
+    _patch_qwen35_moe_config()
     out = Path(out_dir)
+    if out.exists():
+        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
     print(f"merging {adapter_dir} onto {base} → {out}", flush=True)
     model = load_causal(base, qlora=False, dtype=torch.bfloat16)
@@ -1196,16 +1521,236 @@ def _accepted(cls, kwargs: dict) -> dict:
 
 
 def samples_for_trl(rows: list[dict]) -> list[dict]:
-    keep = ("prompt", "gold_command", "phase", "prior_commands", "submit_command")
-    return [{k: r[k] for k in keep} for r in rows]
+    keep = (
+        "prompt",
+        "gold_command",
+        "phase",
+        "prior_commands",
+        "submit_command",
+        "future_obs",
+        "gold_tail",
+    )
+    empty = {"prior_commands": "[]", "future_obs": "[]", "gold_tail": "[]"}
+    return [{k: r.get(k, empty.get(k, "")) for k in keep} for r in rows]
+
+
+def make_generate_many(trainer, tokenizer, args: argparse.Namespace):
+    """Batch chat completions via vLLM if the trainer owns an engine, else HF generate."""
+    max_new = min(2048, int(args.max_completion))
+
+    def apply(messages: list[dict]) -> str:
+        kw = dict(tokenize=False, add_generation_prompt=True)
+        try:
+            return tokenizer.apply_chat_template(messages, enable_thinking=True, **kw)
+        except TypeError:
+            return tokenizer.apply_chat_template(messages, **kw)
+
+    def generate_many(message_lists: list[list[dict]]) -> list[str]:
+        if not message_lists:
+            return []
+        prompts = [apply(m) for m in message_lists]
+        llm = getattr(trainer, "llm", None)
+        if llm is not None:
+            from vllm import SamplingParams
+
+            sp = SamplingParams(
+                temperature=EVAL_TEMPERATURE,
+                top_p=EVAL_TOP_P,
+                top_k=EVAL_TOP_K,
+                max_tokens=max_new,
+                stop_token_ids=[QWEN3_IM_END_TOKEN_ID],
+            )
+            if hasattr(llm, "wake_up"):
+                try:
+                    llm.wake_up()
+                except Exception:
+                    pass
+            outs = llm.generate(prompts, sp, use_tqdm=False)
+            return [o.outputs[0].text for o in outs]
+        import torch
+
+        model = trainer.model
+        was_training = model.training
+        model.eval()
+        out_text: list[str] = []
+        device = next(model.parameters()).device
+        with torch.no_grad():
+            for prompt in prompts:
+                ids = tokenizer(prompt, return_tensors="pt")
+                ids = {k: v.to(device) for k, v in ids.items()}
+                gen = model.generate(
+                    **ids,
+                    max_new_tokens=max_new,
+                    temperature=EVAL_TEMPERATURE,
+                    top_p=EVAL_TOP_P,
+                    top_k=EVAL_TOP_K,
+                    do_sample=True,
+                    eos_token_id=QWEN3_IM_END_TOKEN_ID,
+                )
+                out_text.append(
+                    tokenizer.decode(gen[0, ids["input_ids"].shape[1] :], skip_special_tokens=True)
+                )
+        if was_training:
+            model.train()
+        return out_text
+
+    return generate_many
+
+
+def rollout_eval(samples: list[dict], generate_many, horizon: int) -> list[list[str]]:
+    n = len(samples)
+    turns: list[list[str]] = [[] for _ in range(n)]
+    messages = [[dict(m) for m in (s.get("prompt") or [])] for s in samples]
+    active = list(range(n))
+    for step in range(horizon):
+        if not active:
+            break
+        req = [messages[i] for i in active]
+        gens = generate_many(req)
+        still: list[int] = []
+        for i, gen in zip(active, gens):
+            text = gen or ""
+            turns[i].append(text)
+            messages[i].append({"role": "assistant", "content": text})
+            if asked_submit(first_command(text)):
+                continue
+            if not think_closed(text) or not action_blocks(text):
+                continue
+            obs = _obs_list(samples[i].get("future_obs") or "[]")
+            if step >= len(obs):
+                continue
+            messages[i].append({"role": "user", "content": str(obs[step])})
+            still.append(i)
+        active = still
+    return turns
+
+
+def _score_sample(turns: list[str], sample: dict) -> dict[str, Any]:
+    return score_trajectory(
+        turns,
+        phase=str(sample.get("phase") or "cold"),
+        prior=_priors(sample.get("prior_commands") or "[]"),
+        gold_cmd=str(sample.get("gold_command") or ""),
+        submit_cmd=str(sample.get("submit_command") or ""),
+    )
+
+
+def run_local_eval(
+    *,
+    rows: list[dict],
+    generate_many,
+    horizon: int,
+    n: int,
+    step: str | int,
+) -> str:
+    subset = rows[: max(1, min(n, len(rows)))]
+    trained_turns = rollout_eval(subset, generate_many, horizon)
+    trained_scores = [_score_sample(t, s) for t, s in zip(trained_turns, subset)]
+    gold_scores = []
+    looper_scores = []
+    by_phase: dict[str, list[dict]] = defaultdict(list)
+    for sample, ts in zip(subset, trained_turns):
+        gold_tail = _json(sample.get("gold_tail") or "[]")
+        if not isinstance(gold_tail, list) or not gold_tail:
+            gold_tail = []
+        gold_scores.append(_score_sample([str(x) for x in gold_tail], sample))
+        first = str(sample.get("gold_command") or "ls")
+        looper_scores.append(_score_sample(_loop_turns(first, horizon), sample))
+        by_phase[str(sample.get("phase") or "cold")].append(_score_sample(ts, sample))
+    report = format_eval_report(
+        step=step,
+        n=len(subset),
+        horizon=horizon,
+        trained=summarize_scores(trained_scores),
+        gold=summarize_scores(gold_scores),
+        looper=summarize_scores(looper_scores),
+        by_phase=by_phase,
+    )
+    return report
+
+
+def local_eval_from_checkpoint(args: argparse.Namespace) -> None:
+    import torch
+    from peft import PeftModel
+    from transformers import AutoTokenizer
+
+    rows = load_prompts(args)
+    tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+    ckpt = args.local_eval
+    print(f"local-eval loading {ckpt} (base={args.base})", flush=True)
+    if (Path(ckpt) / "adapter_config.json").exists():
+        model = load_causal(args.base, qlora=False, dtype=torch.bfloat16)
+        model = PeftModel.from_pretrained(model, ckpt)
+    else:
+        model = load_causal(ckpt, qlora=False, dtype=torch.bfloat16)
+    model.eval()
+
+    class _T:
+        model = model
+        llm = None
+
+    generate_many = make_generate_many(_T(), tokenizer, args)
+    report = run_local_eval(
+        rows=rows,
+        generate_many=generate_many,
+        horizon=args.horizon,
+        n=args.eval_samples,
+        step=Path(ckpt).name,
+    )
+    print(report, flush=True)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "local_eval.txt").write_text(report + "\n")
 
 
 def train(args: argparse.Namespace) -> None:
+    global GENERATE_MANY, TRAIN_HORIZON
     import torch
     from datasets import Dataset
     from peft import LoraConfig
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer, TrainerCallback
     from trl import GRPOConfig, GRPOTrainer
+
+    class _FreeCuda(TrainerCallback):
+        def on_step_end(self, *args, **kwargs):
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    eval_at = {int(x) for x in str(args.eval_at).split(",") if x.strip().isdigit()}
+
+    class _LocalEval(TrainerCallback):
+        def __init__(self, eval_rows: list[dict], at: set[int], horizon: int, n: int, out: str):
+            super().__init__()
+            self.rows = eval_rows
+            self.eval_at = at
+            self.horizon = horizon
+            self.n = n
+            self.out = out
+
+        def on_step_end(self, cb_args, state, control, **kwargs):
+            if state.global_step not in self.eval_at:
+                return
+            if _rank() != 0:
+                return
+            if GENERATE_MANY is None:
+                return
+            try:
+                report = run_local_eval(
+                    rows=self.rows,
+                    generate_many=GENERATE_MANY,
+                    horizon=self.horizon,
+                    n=self.n,
+                    step=state.global_step,
+                )
+                print(report, flush=True)
+                Path(self.out).mkdir(parents=True, exist_ok=True)
+                (Path(self.out) / f"local_eval_step{state.global_step}.txt").write_text(report + "\n")
+            except Exception as exc:
+                print(f"local eval @ step {state.global_step} failed: {exc}", flush=True)
 
     rows = load_prompts(args)
     ds = Dataset.from_list(samples_for_trl(rows))
@@ -1230,9 +1775,14 @@ def train(args: argparse.Namespace) -> None:
     if qlora and not args.no_vllm:
         print("warning: QLoRA + vLLM is fragile; prefer bf16 LoRA on 8×80GB", flush=True)
 
-    print(f"loading {args.base} qlora={qlora}", flush=True)
+    TRAIN_HORIZON = args.train_horizon
+    print(
+        f"loading {args.base} qlora={qlora}  train_horizon={TRAIN_HORIZON} "
+        f"eval_horizon={args.horizon} eval_at={sorted(eval_at)} lr={args.lr} beta={args.beta}",
+        flush=True,
+    )
     model = load_causal(args.base, qlora=qlora, dtype=torch.bfloat16)
-    targets = pick_lora_targets(model, expert_stride=args.lora_expert_stride)
+    targets, packed = pick_lora_targets(model, expert_stride=args.lora_expert_stride)
     peft = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_r * 2,
@@ -1240,6 +1790,7 @@ def train(args: argparse.Namespace) -> None:
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=targets,
+        target_parameters=packed or None,
     )
 
     cfg = GRPOConfig(**_accepted(GRPOConfig, dict(
@@ -1266,7 +1817,7 @@ def train(args: argparse.Namespace) -> None:
         vllm_mode=args.vllm_mode,
         vllm_gpu_memory_utilization=args.vllm_mem,
         vllm_tensor_parallel_size=args.vllm_tp,
-        vllm_enable_sleep_mode=True,
+        vllm_enable_sleep_mode=TRAIN_HORIZON <= 1,
         chat_template_kwargs={"enable_thinking": True},
         generation_kwargs=(
             {"stop_token_ids": [QWEN3_IM_END_TOKEN_ID]}
@@ -1277,7 +1828,8 @@ def train(args: argparse.Namespace) -> None:
         loss_type="dapo",
         disable_dropout=True,
         mask_truncated_completions=True,
-        log_completions=True,
+        log_completions=not args.quiet,
+        disable_tqdm=args.quiet,
         max_grad_norm=1.0,
         warmup_ratio=0.03,
         lr_scheduler_type="cosine",
@@ -1292,10 +1844,25 @@ def train(args: argparse.Namespace) -> None:
         train_dataset=ds,
         processing_class=tokenizer,
         peft_config=peft,
+        callbacks=[_FreeCuda(), _LocalEval(rows, eval_at, args.horizon, args.eval_samples, args.out)],
     )))
+    GENERATE_MANY = make_generate_many(trainer, tokenizer, args)
     trainer.train()
     trainer.save_model(args.out)
     tokenizer.save_pretrained(args.out)
+    if _rank() == 0 and GENERATE_MANY is not None and args.steps not in eval_at:
+        try:
+            report = run_local_eval(
+                rows=rows,
+                generate_many=GENERATE_MANY,
+                horizon=args.horizon,
+                n=args.eval_samples,
+                step=f"final-{args.steps}",
+            )
+            print(report, flush=True)
+            (Path(args.out) / f"local_eval_step{args.steps}.txt").write_text(report + "\n")
+        except Exception as exc:
+            print(f"final local eval failed: {exc}", flush=True)
     submit = Path(args.out) / "submit"
     try:
         export_checkpoint(args.out, str(submit), args.base)
@@ -1336,6 +1903,65 @@ def self_test() -> None:
     assert gold_s[0] > 0.3, gold_s
     assert sub[5] == 1.0, sub
     assert think_closed(good) and not think_closed(empty)
+    ver = verify_traj_reward(comps, **kwargs)
+    assert ver[4] == 1.0 and ver[3] == 0.4 and ver[0] == 0.0, ver
+
+    def _turn(cmd: str) -> str:
+        return f"<think>\nlook\n</think>\n\n```bash\n{cmd}\n```"
+
+    gold_traj = [
+        _turn("ls src"),
+        _turn("cat -n src/parse.py"),
+        _turn("grep -n off src/parse.py"),
+        _turn("sed -i 's/a/b/' src/parse.py"),
+        _turn("pytest tests/test_parse.py"),
+        _turn("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"),
+    ]
+    submit_cmd = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+    s_gold = score_trajectory(gold_traj, phase="cold", prior=[], gold_cmd="ls src", submit_cmd=submit_cmd)
+    s_loop = score_trajectory(_loop_turns("ls -la", 8), phase="cold", prior=["ls -la"], gold_cmd="ls src", submit_cmd=submit_cmd)
+    s_one = score_trajectory([good], phase="cold", prior=["ls -la"], gold_cmd=gold, submit_cmd=submit_cmd)
+    assert s_loop["total"] == 0.0 and s_loop["looped"], s_loop
+    assert s_gold["total"] > 0.5 and s_gold["verify"] == 1.0 and s_gold["action"] == 1.0, s_gold
+    assert s_gold["total"] > s_one["total"], (s_gold, s_one)
+
+    global GENERATE_MANY, TRAIN_HORIZON, _ROLL_KEY, _ROLL_TURNS
+    fake_calls: list[int] = []
+
+    def fake_many(message_lists):
+        fake_calls.append(len(message_lists))
+        return [_turn("cat src/parse.py")] * len(message_lists)
+
+    GENERATE_MANY = fake_many
+    TRAIN_HORIZON = 3
+    _ROLL_KEY, _ROLL_TURNS = None, []
+    rolled = _batch_turns(
+        [_turn("ls src")],
+        prompts=[[{"role": "user", "content": "fix parse.py"}]],
+        future_obs=[json.dumps(["obs1", "ok2", "ok3"])],
+    )
+    assert len(rolled[0]) == 3, rolled
+    assert first_command(rolled[0][0]) == "ls src"
+    assert first_command(rolled[0][1]) == "cat src/parse.py"
+    assert fake_calls == [1, 1], fake_calls
+    GENERATE_MANY = None
+    TRAIN_HORIZON = 1
+    _ROLL_KEY, _ROLL_TURNS = None, []
+
+    demo_trained = summarize_scores([s_one])
+    demo_gold = summarize_scores([s_gold])
+    demo_loop = summarize_scores([s_loop])
+    print(
+        format_eval_report(
+            step="self-test (synthetic, not a 100-step 35B run)",
+            n=1,
+            horizon=8,
+            trained=demo_trained,
+            gold=demo_gold,
+            looper=demo_loop,
+            by_phase={"cold": [s_one]},
+        )
+    )
 
     rendered = render_messages(
         {
@@ -1379,6 +2005,8 @@ def self_test() -> None:
     assert eval_turn_idx("at_edit", 4, 5, random.Random("x")) == 4
     sample = _row_to_sample(row, source="mini-coder", idx=0)
     assert sample and sample["prompt"] and sample["family"] == "pr", sample
+    assert isinstance(_json(sample["future_obs"]), list), sample
+    assert isinstance(_json(sample["gold_tail"]), list) and _json(sample["gold_tail"]), sample
     # at_edit prefix must already contain the edit (eval sample_phase)
     at_row = dict(row)
     at_row["instance_id"] = "demo__repo.at"
@@ -1399,21 +2027,36 @@ def self_test() -> None:
 
     names = [
         "model.language_model.layers.0.self_attn.q_proj",
+        "model.language_model.layers.0.linear_attn.in_proj_qkv",
         "model.language_model.layers.0.mlp.shared_expert.gate_proj",
         "model.language_model.layers.0.mlp.experts.0.gate_proj",
         "model.language_model.layers.0.mlp.experts.1.gate_proj",
+        "model.language_model.layers.0.mlp.gate",
+        "model.language_model.layers.0.mlp.shared_expert_gate",
         "model.visual.blocks.0.attn.q_proj",
     ]
 
+    class _Router:
+        """Stand-in for Qwen3_5MoeTopKRouter — not a PEFT-supported module."""
+
     class _M:
         def named_modules(self):
-            return [(n, None) for n in names]
+            for n in names:
+                yield n, _Router() if n.endswith(".mlp.gate") else None
 
-    picked = pick_lora_targets(_M(), expert_stride=8)
+        def named_parameters(self):
+            yield "model.language_model.layers.0.mlp.experts.gate_up_proj", None
+            yield "model.visual.blocks.0.mlp.experts.gate_up_proj", None
+
+    picked, packed = pick_lora_targets(_M(), expert_stride=8)
     assert "model.language_model.layers.0.self_attn.q_proj" in picked
+    assert "model.language_model.layers.0.linear_attn.in_proj_qkv" in picked
     assert "model.language_model.layers.0.mlp.experts.0.gate_proj" in picked
     assert "model.language_model.layers.0.mlp.experts.1.gate_proj" not in picked
-    assert all("visual" not in n for n in picked)
+    assert "model.language_model.layers.0.mlp.shared_expert_gate" in picked
+    assert "model.language_model.layers.0.mlp.gate" not in picked
+    assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in packed
+    assert all("visual" not in n for n in picked + packed)
     print("self-test ok")
 
 
@@ -1434,22 +2077,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="LoRA every Nth MoE expert (8 → 32/256). 1 is all experts and will OOM.",
     )
     p.add_argument("--qlora", action="store_true", help="4-bit QLoRA (default is bf16 LoRA; 35B fits on 8×80GB)")
-    p.add_argument("--lr", type=float, default=1e-5)
-    p.add_argument("--beta", type=float, default=0.02, help="GRPO KL; keep small so we stay an agent")
+    p.add_argument("--lr", type=float, default=5e-6, help="keep low so CXXV is not erased")
+    p.add_argument("--beta", type=float, default=0.05, help="GRPO KL; higher than 1-turn recipe")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--num-generations", type=int, default=8)
     p.add_argument("--max-prompt", type=int, default=16384)
     p.add_argument("--max-completion", type=int, default=EVAL_MAX_NEW_TOKENS)
     p.add_argument("--epochs", type=float, default=1.0)
-    p.add_argument("--steps", type=int, default=400)
+    p.add_argument("--steps", type=int, default=100)
     p.add_argument("--save-steps", type=int, default=50)
     p.add_argument("--report-to", default="none")
     p.add_argument("--judge", action="store_true", help="add OpenRouter GLM judge reward")
     p.add_argument("--no-vllm", action="store_true")
     p.add_argument("--vllm-mode", default="colocate", choices=("colocate", "server"))
-    p.add_argument("--vllm-mem", type=float, default=0.28)
+    p.add_argument("--vllm-mem", type=float, default=0.40, help="raise vs 1-turn; extra-turn KV needs headroom")
     p.add_argument("--vllm-tp", type=int, default=1)
+    p.add_argument("--horizon", type=int, default=8, help="local-eval rollout turns")
+    p.add_argument("--train-horizon", type=int, default=4, help="extra on-policy turns scored in GRPO rewards")
+    p.add_argument("--eval-samples", type=int, default=32, help="prefixes for local multi-turn proxy")
+    p.add_argument("--eval-at", default="100", help="comma-separated steps to print local multi-turn score")
+    p.add_argument("--local-eval", default="", help="score a checkpoint (adapter dir or merged) with local proxy")
+    p.add_argument("--quiet", action="store_true", help="no completion dumps or tqdm; one metrics line per step")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="load prompts and print the mix, then exit")
     p.add_argument("--export", nargs=2, metavar=("ADAPTER", "OUT"), help="merge LoRA + pin genesis metadata")
@@ -1467,6 +2116,9 @@ def main() -> None:
         return
     if args.export:
         export_checkpoint(args.export[0], args.export[1], args.base)
+        return
+    if args.local_eval:
+        local_eval_from_checkpoint(args)
         return
     if args.dry_run:
         load_prompts(args)
