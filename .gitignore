@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Training runs, checkpoints, merged submit models
+run-*/
+run-judge/
+albedo-rft/
+checkpoint-*/
+submit*/
+submit-step*/
+*.safetensors
+*.bin
+*.pt
+*.pth
+adapter_model.safetensors
+adapter_config.json
+trainer_state.json
+optimizer.pt
+rng_state.pth
+scheduler.pt
+training_args.bin
+
+# Local eval / prompt cache
+king_eval_rollouts.json
+prompts.v4.json
+local_eval*.txt
+training.log
+*.log
+
+# Hugging Face / datasets / vLLM
+.cache/
+hf_cache/
+huggingface/
+.huggingface/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
