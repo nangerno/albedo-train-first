@@ -5,8 +5,8 @@ accelerate launch --num_processes 8 train.py \
   --base dendriteholdings/albedo-qwen3.6-35b-king-CXXV \
   --out ./run-judge \
   --vllm-mode colocate \
-  --vllm-tp 8 --vllm-mem 0.40 \
-  --steps 50 --save-steps 25 --eval-at 50 \
+  --vllm-tp 8 --vllm-mem 0.16 \
+  --steps 100 --save-steps 25 --eval-at 50 \
   --train-horizon 8 \
   --lr 1e-5 --beta 0.04 \
   --judge --quiet

@@ -37,8 +37,8 @@ exec accelerate launch --num_processes 8 train.py \
   --out ./run-judge \
   --vllm-mode colocate \
   --vllm-tp 8 \
-  --vllm-mem 0.40 \
-  --steps 50 \
+  --vllm-mem 0.16 \
+  --steps 100 \
   --save-steps 25 \
   --eval-at 50 \
   --train-horizon 8 \
