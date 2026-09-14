@@ -1,32 +1,31 @@
 #!/usr/bin/env python3
-"""Albedo SN97 RFT trainer — one script, contracts copied from albedo-base.
+"""Albedo SN97 DPO trainer — one script, contracts copied from albedo-base.
 
 King-of-the-hill on Bittensor netuid 97. Challengers must be Qwen3.6-35B-A3B
 (MoE, 256 experts / 8 active, Qwen3VL wrapper), beat the reigning king by a
 2.5% margin on two independent evals, and survive a genesis-metadata pin +
 16-bit + dedup gate.
 
-Eval is a 12/16-turn coding-agent duel. Prefixes are cut by the eval sampler
-(cold = assistant turn 1 or 2, pre_edit = first_edit-2, at_edit = first_edit
-so the edit is already in the prefix). Score is a yes-rate against a
-milestone checklist. Looped or unformatted trajectories are scored 0.
+Pipeline (offline DPO, not GRPO):
+  1. Sample SN97 prefixes from gold trajectories (cold/pre_edit/at_edit).
+  2. Roll the **current king** K times on each prefix (dataset obs replay) and
+     keep the gold remaining turns as an extra candidate.
+  3. Score every trajectory with **GLM-5.2** (explore/claims/action/verify).
+  4. Save preference pairs (chosen = higher GLM, rejected = lower, margin
+     gate). DPO trains the **next assistant turn** at the SN97 cut — the
+     prefix already is the explore / edit / verify step. Full-horizon GLM
+     is the label, not the completion (avoids teaching obs tokens or two
+     bash blocks in one turn).
+  5. LoRA DPO on the king. Checkpoints merge to a genesis-pinned submit.
 
-This script does GRPO. Reward is a **multi-turn rollout** (replay the dataset's
-next observations) plus an optional **GLM-5.2 judge** on that trajectory
-(explore / claims / action / verification — same axes as SN97). Gradients
-still flow through turn 1 (stock GRPO). Local eval at step 50 is the SN97 duel: live 12/16-turn king (CXXV) vs
-challenger, GLM checklist, loop/truncate → 0. gold_tail is only the question
-reference, not the opponent. Checkpoints merge to a genesis-pinned submit
-model every 25 steps.
-
-    pip install 'trl>=0.24' peft bitsandbytes accelerate datasets transformers vllm httpx
-    export OPENROUTER_API_KEY=...   # required for --judge and SN97 local eval
+    pip install -r requirements.txt
+    export OPENROUTER_API_KEY=...   # GLM-5.2 pair scoring + SN97 local eval
 
     python train.py --self-test
-    python train.py --dry-run --num-prompts 256
-    accelerate launch --num_processes 8 train.py --base <king> --out ./run --vllm-tp 8 --vllm-mem 0.40 --judge
-    python train.py --local-eval ./run/checkpoint-50 --base <king> --data <shards>
-    python train.py --export ./run/checkpoint-50 ./submit --base <base>
+    python train.py --build-dpo --base <king> --out ./run-dpo --vllm-tp 8 --vllm-mem 0.90
+    accelerate launch --num_processes 8 train.py --dpo-data ./run-dpo/dpo_pairs.jsonl --base <king> --out ./run-dpo --no-vllm
+    python train.py --local-eval ./run-dpo/checkpoint-100 --base <king>
+    python train.py --export ./run-dpo/checkpoint-100 ./submit --base <base>
 """
 
 from __future__ import annotations
@@ -98,6 +97,9 @@ EVAL_TEMPERATURE = 1.0
 EVAL_TOP_P = 0.95
 EVAL_TOP_K = 20
 EVAL_MAX_NEW_TOKENS = 4096
+MAX_TRAJ_COMPLETION_TOKENS = 12_288
+DPO_MARGIN = 0.15
+JUDGE_AXIS_WEIGHTS = (("explore", 0.59), ("claims", 0.17), ("verification", 0.15), ("action", 0.09))
 HORIZON_STRATA = (12, 16)
 CHALLENGER_WIN_MARGIN = 0.025
 MILESTONE_TAGS = ("reference:claims", "reference:explore", "reference:action", "reference:verification")
@@ -1023,12 +1025,14 @@ def _collect_prompts(args: argparse.Namespace) -> list[dict]:
     return chosen
 
 
-# ── multi-turn rollout (reward-only; GRPO logprobs stay on turn 1) ─────────
+# ── multi-turn rollout (reward + GRPO loss on every assistant turn) ───────
 
 GENERATE_MANY = None  # set in train(): list[list[dict]] -> list[str]
 TRAIN_HORIZON = 1
 _ROLL_KEY: int | None = None
 _ROLL_TURNS: list[list[str]] = []
+_ROLL_EXTRA_IDS: list[list[list[int]]] = []
+_STITCHED_TURNS: list[list[str]] | None = None
 
 
 def _priors(raw: str) -> list[str]:
@@ -1199,6 +1203,87 @@ def format_eval_report(
     return "\n".join(lines)
 
 
+def _id_list(seq: Any) -> list[int]:
+    if seq is None:
+        return []
+    return [int(x) for x in list(seq)]
+
+
+def _chat_text(tokenizer, messages: list[dict], *, add_generation_prompt: bool) -> str:
+    kw: dict[str, Any] = dict(tokenize=False, add_generation_prompt=add_generation_prompt)
+    try:
+        return tokenizer.apply_chat_template(messages, enable_thinking=True, **kw)
+    except TypeError:
+        return tokenizer.apply_chat_template(messages, **kw)
+
+
+def _encode(tokenizer, text: str) -> list[int]:
+    ids = tokenizer(text, add_special_tokens=False).get("input_ids") or []
+    return [int(x) for x in ids]
+
+
+def bridge_token_ids(tokenizer, messages: list[dict], obs: str) -> list[int]:
+    """Tokens between the end of the last assistant turn and the next generation prompt."""
+    before = _chat_text(tokenizer, messages, add_generation_prompt=False)
+    after = _chat_text(
+        tokenizer,
+        messages + [{"role": "user", "content": obs}],
+        add_generation_prompt=True,
+    )
+    if after.startswith(before):
+        return _encode(tokenizer, after[len(before) :])
+    b_ids, a_ids = _encode(tokenizer, before), _encode(tokenizer, after)
+    i = 0
+    n = min(len(b_ids), len(a_ids))
+    while i < n and b_ids[i] == a_ids[i]:
+        i += 1
+    return a_ids[i:]
+
+
+def extend_completion_with_turns(
+    *,
+    prompt: list[dict],
+    t1_ids: list[int],
+    turns: list[str],
+    extra_ids: list[list[int]],
+    observations: list[str],
+    tokenizer,
+    max_tokens: int = MAX_TRAJ_COMPLETION_TOKENS,
+) -> tuple[list[int], list[int]]:
+    """Stitch t1 + (obs bridge + t2)* into GRPO completion_ids.
+
+    env_mask is 1 on model-generated assistant tokens, 0 on observation / template bridges.
+    """
+    ids = [int(x) for x in (t1_ids or [])]
+    mask = [1] * len(ids)
+    if tokenizer is None or len(turns) <= 1:
+        return ids[:max_tokens], mask[:max_tokens]
+    msgs = [dict(m) for m in prompt]
+    msgs.append({"role": "assistant", "content": turns[0]})
+    for i, turn in enumerate(turns[1:], start=1):
+        if i - 1 >= len(observations):
+            break
+        obs = str(observations[i - 1])
+        bridge = bridge_token_ids(tokenizer, msgs, obs)
+        turn_ids = list(extra_ids[i - 1]) if i - 1 < len(extra_ids) and extra_ids[i - 1] else []
+        if not turn_ids:
+            turn_ids = _encode(tokenizer, turn or "")
+            if turn_ids and turn_ids[-1] != QWEN3_IM_END_TOKEN_ID:
+                turn_ids.append(QWEN3_IM_END_TOKEN_ID)
+        if max_tokens and len(ids) + len(bridge) + len(turn_ids) > max_tokens:
+            break
+        ids.extend(bridge)
+        mask.extend([0] * len(bridge))
+        ids.extend(turn_ids)
+        mask.extend([1] * len(turn_ids))
+        msgs.append({"role": "user", "content": obs})
+        msgs.append({"role": "assistant", "content": turn})
+    if max_tokens and len(ids) > max_tokens:
+        ids = ids[:max_tokens]
+        mask = mask[:max_tokens]
+    return ids, mask
+
+
 def _loop_turns(cmd: str, n: int) -> list[str]:
     cmd = cmd or "ls"
     body = f"<think>\nlook around\n</think>\n\n```bash\n{cmd}\n```"
@@ -1206,17 +1291,21 @@ def _loop_turns(cmd: str, n: int) -> list[str]:
 
 
 def _batch_turns(completions, prompts=None, future_obs=None, **_kwargs) -> list[list[str]]:
-    """Turn-1 GRPO completions, plus extra on-policy turns when GENERATE_MANY is set."""
-    global _ROLL_KEY, _ROLL_TURNS
+    """On-policy turns for rewards. Extra turns are also stitched into the GRPO loss."""
+    global _ROLL_KEY, _ROLL_TURNS, _ROLL_EXTRA_IDS
     key = id(completions)
     if _ROLL_KEY == key and len(_ROLL_TURNS) == len(completions):
         return _ROLL_TURNS
     n = len(completions)
+    if _STITCHED_TURNS is not None and len(_STITCHED_TURNS) == n:
+        _ROLL_KEY, _ROLL_TURNS = key, _STITCHED_TURNS
+        return _STITCHED_TURNS
     t1 = [_completion_text(c) for c in completions]
     turns: list[list[str]] = [[t] for t in t1]
+    extra_ids: list[list[list[int]]] = [[] for _ in range(n)]
     horizon = TRAIN_HORIZON
     if GENERATE_MANY is None or horizon <= 1:
-        _ROLL_KEY, _ROLL_TURNS = key, turns
+        _ROLL_KEY, _ROLL_TURNS, _ROLL_EXTRA_IDS = key, turns, extra_ids
         return turns
 
     def prompt_i(i: int) -> list[dict]:
@@ -1265,13 +1354,15 @@ def _batch_turns(completions, prompts=None, future_obs=None, **_kwargs) -> list[
             active = []
             continue
         if still and gens and len(gens) == len(still):
-            for i, gen in zip(still, gens):
+            gen_ids = list(getattr(GENERATE_MANY, "last_ids", None) or [])
+            for j, (i, gen) in enumerate(zip(still, gens)):
                 turns[i].append(gen or "")
+                extra_ids[i].append(_id_list(gen_ids[j]) if j < len(gen_ids) else [])
                 messages[i].append({"role": "assistant", "content": gen or ""})
             active = still
         else:
             active = []
-    _ROLL_KEY, _ROLL_TURNS = key, turns
+    _ROLL_KEY, _ROLL_TURNS, _ROLL_EXTRA_IDS = key, turns, extra_ids
     if horizon > 1:
         _free_cuda()
     return turns
@@ -1415,11 +1506,12 @@ def verify_traj_reward(
     return out
 
 
-def gold_reward(completions, gold_command=None, **kwargs) -> list[float]:
-    """Weak turn-1 overlap. Kept tiny so it cannot dominate GLM / claims / verify."""
+def gold_reward(completions, gold_command=None, prompts=None, future_obs=None, **kwargs) -> list[float]:
+    """Weak first-turn overlap. Kept tiny so it cannot dominate GLM / claims / verify."""
+    turns_b = _batch_turns(completions, prompts=prompts, future_obs=future_obs, **kwargs)
     out = []
-    for i, completion in enumerate(completions):
-        cmd = first_command(_completion_text(completion))
+    for i, turns in enumerate(turns_b):
+        cmd = first_command(turns[0] if turns else "")
         gold = _col(gold_command, i)
         if not cmd or not gold:
             out.append(0.0)
@@ -1564,6 +1656,300 @@ REWARD_FUNCS = [
     gold_reward,
     submit_reward,
 ]
+
+
+def glm_score_turns(
+    turns: list[str],
+    *,
+    prompt: list | str | None,
+    phase: str,
+    gold_tail: Any,
+) -> float:
+    """GLM-5.2 score in ~[0, 2]. Format/loop → 0. Same axes as SN97."""
+    if not turns or _cmds_looped([first_command(t) for t in turns]) or any(_format_score(t) < 1.0 for t in turns):
+        return 0.0
+    key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("ALBEDO_JUDGE_OPENROUTER_API_KEY")
+    if not key:
+        return 0.0
+    try:
+        import httpx
+    except ImportError:
+        return 0.0
+    if isinstance(prompt, list):
+        prefix = "\n".join(f"{m.get('role', '')}: {(m.get('content') or '')[:500]}" for m in prompt[-4:])
+    else:
+        prefix = str(prompt or "")[-2000:]
+    traj = [f"TURN {i}: {first_command(text) or (text or '')[:400]}" for i, text in enumerate(turns, start=1)]
+    hints = []
+    tail = _json(gold_tail if isinstance(gold_tail, str) or gold_tail is not None else "[]")
+    if isinstance(tail, list):
+        for text in tail[:6]:
+            cmd = first_command(str(text))
+            if cmd:
+                hints.append(cmd)
+    system = (
+        "You score a coding-agent trajectory the way Albedo SN97 does. "
+        "Milestones: explore (right files/facts), claims (specific correct understanding), "
+        "action (the actual edit/fix), verification (a check that confirms the change). "
+        "Penalize loops, generic ls/pwd, and tests that never follow an edit. "
+        "Reply with JSON only: "
+        '{"explore":0.0,"claims":0.0,"action":0.0,"verification":0.0}'
+    )
+    user = f"PHASE: {phase}\nPREFIX (truncated):\n{prefix[-1800:]}\n\nTRAJECTORY:\n" + "\n".join(traj) + "\n"
+    if hints:
+        user += "\nTEACHER NEXT ACTIONS (hints, not the only valid path):\n" + "\n".join(hints)
+    model = os.environ.get("ALBEDO_JUDGE_EVALUATOR_MODEL", "z-ai/glm-5.2")
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            r = client.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": model,
+                    "temperature": 0,
+                    "max_tokens": 80,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                },
+            )
+            r.raise_for_status()
+            raw = r.json()["choices"][0]["message"]["content"] or ""
+        blob = raw[raw.find("{") : raw.rfind("}") + 1] if "{" in raw else raw
+        parsed = _json(blob)
+        if isinstance(parsed, dict):
+            total = 0.0
+            for axis, w in JUDGE_AXIS_WEIGHTS:
+                total += w * float(parsed.get(axis) or 0)
+            return max(0.0, min(2.0, 2.0 * total))
+        num = re.search(r"0?\.\d+|1(?:\.0+)?|0", raw)
+        return max(0.0, min(2.0, 2.0 * float(num.group()))) if num else 0.0
+    except Exception:
+        return 0.0
+
+
+def score_candidate(turns: list[str], sample: dict, *, source: str) -> dict[str, Any]:
+    """GLM primary, tiny heuristic tie-break. Format/loop stay 0."""
+    prior = _priors(sample.get("prior_commands") or "[]")
+    heuristic = score_trajectory(
+        turns,
+        phase=str(sample.get("phase") or "cold"),
+        prior=prior,
+        gold_cmd=str(sample.get("gold_command") or ""),
+        submit_cmd=str(sample.get("submit_command") or ""),
+    )
+    glm = glm_score_turns(
+        turns,
+        prompt=sample.get("prompt"),
+        phase=str(sample.get("phase") or "cold"),
+        gold_tail=sample.get("gold_tail") or "[]",
+    )
+    zero = ""
+    if not turns:
+        zero = "empty"
+    elif any(_format_score(t) < 1.0 for t in turns):
+        zero = "format"
+    elif _cmds_looped([first_command(t) for t in turns]):
+        zero = "loop"
+    score = 0.0 if zero else (float(glm) + 0.15 * float(heuristic.get("total") or 0.0))
+    return {
+        "turns": turns,
+        "src": source,
+        "score": score,
+        "glm": glm,
+        "heuristic": float(heuristic.get("total") or 0.0),
+        "zero": zero,
+    }
+
+
+def pick_dpo_pair(sample: dict, candidates: list[dict], *, margin: float) -> dict | None:
+    """Chosen = best GLM trajectory, rejected = worst usable. Skip thin margins."""
+    ok = [c for c in candidates if float(c.get("score") or 0) > 0 and (c.get("turns") or [""])[0]]
+    if len(ok) < 2:
+        return None
+    chosen = max(ok, key=lambda c: float(c["score"]))
+    rejected = min(ok, key=lambda c: float(c["score"]))
+    if float(chosen["score"]) - float(rejected["score"]) < margin:
+        return None
+    c0 = (chosen["turns"][0] or "").strip()
+    r0 = (rejected["turns"][0] or "").strip()
+    if not c0 or not r0 or c0 == r0:
+        return None
+    return {
+        "prompt": sample["prompt"],
+        "chosen": [{"role": "assistant", "content": chosen["turns"][0]}],
+        "rejected": [{"role": "assistant", "content": rejected["turns"][0]}],
+        "chosen_score": chosen["score"],
+        "rejected_score": rejected["score"],
+        "chosen_src": chosen["src"],
+        "rejected_src": rejected["src"],
+        "chosen_glm": chosen["glm"],
+        "rejected_glm": rejected["glm"],
+        "phase": sample.get("phase"),
+        "instance_id": sample.get("instance_id"),
+        "chosen_turns": chosen["turns"],
+        "rejected_turns": rejected["turns"],
+    }
+
+
+def dpo_pairs_path(args: argparse.Namespace) -> Path:
+    if getattr(args, "dpo_data", ""):
+        return Path(args.dpo_data)
+    return Path(args.out) / "dpo_pairs.jsonl"
+
+
+def save_dpo_pairs(path: Path, pairs: list[dict], meta: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".jsonl.tmp")
+    with tmp.open("w") as fh:
+        for row in pairs:
+            fh.write(json.dumps(row) + "\n")
+    tmp.replace(path)
+    (path.with_suffix(".meta.json")).write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {len(pairs)} DPO pairs → {path}", flush=True)
+
+
+def load_dpo_pairs(path: Path) -> list[dict]:
+    rows = []
+    with path.open() as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if row.get("prompt") and row.get("chosen") and row.get("rejected"):
+                rows.append(row)
+    return rows
+
+
+def gold_horizon_turns(sample: dict, horizon: int) -> list[str]:
+    tail = _json(sample.get("gold_tail") or "[]")
+    if not isinstance(tail, list):
+        return []
+    return [str(t) for t in tail[:horizon] if str(t).strip()]
+
+
+def roll_king_k(
+    sample: dict,
+    generate_many,
+    *,
+    k: int,
+    horizon: int,
+) -> list[list[str]]:
+    global GENERATE_MANY, TRAIN_HORIZON, _STITCHED_TURNS, _ROLL_KEY, _ROLL_TURNS
+    GENERATE_MANY = generate_many
+    TRAIN_HORIZON = horizon
+    _STITCHED_TURNS = None
+    _ROLL_KEY, _ROLL_TURNS = None, []
+    prefix = sample.get("prompt") or []
+    if not isinstance(prefix, list):
+        prefix = [{"role": "user", "content": str(prefix)}]
+    prompts = [list(prefix) for _ in range(k)]
+    t1s = generate_many(prompts)
+    obs = sample.get("future_obs") or "[]"
+    return _batch_turns(t1s, prompts=prompts, future_obs=[obs] * k)
+
+
+def build_dpo_pairs(args: argparse.Namespace, samples: list[dict], generate_many) -> list[dict]:
+    key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("ALBEDO_JUDGE_OPENROUTER_API_KEY")
+    if not key:
+        raise SystemExit("OPENROUTER_API_KEY is required to score DPO pairs with GLM-5.2")
+    k = max(2, int(args.num_generations))
+    horizon = max(1, int(args.train_horizon))
+    margin = float(getattr(args, "dpo_margin", DPO_MARGIN))
+    use_gold = not bool(getattr(args, "no_gold", False))
+    pairs: list[dict] = []
+    skips: Counter[str] = Counter()
+    src_counts: Counter[str] = Counter()
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = max(1, int(os.environ.get("ALBEDO_JUDGE_CONCURRENCY", "12")))
+
+    for i, sample in enumerate(samples):
+        king_turns = roll_king_k(sample, generate_many, k=k, horizon=horizon)
+        items: list[tuple[list[str], str]] = [(t, "king") for t in king_turns]
+        if use_gold:
+            gturns = gold_horizon_turns(sample, horizon)
+            if gturns:
+                items.append((gturns, "gold"))
+
+        def score_one(item: tuple[list[str], str], snap: dict = sample) -> dict:
+            turns, source = item
+            return score_candidate(turns, snap, source=source)
+
+        with ThreadPoolExecutor(max_workers=min(workers, max(1, len(items)))) as pool:
+            cands = list(pool.map(score_one, items))
+        pair = pick_dpo_pair(sample, cands, margin=margin)
+        if pair is None:
+            skips["no_pair"] += 1
+        else:
+            pairs.append(pair)
+            src_counts[f"{pair['chosen_src']}>{pair['rejected_src']}"] += 1
+        if (i + 1) % 10 == 0 or i + 1 == len(samples):
+            print(
+                f"dpo build {i + 1}/{len(samples)}  pairs={len(pairs)}  "
+                f"skips={skips['no_pair']}  src={dict(src_counts)}",
+                flush=True,
+            )
+    meta = {
+        "n_prompts": len(samples),
+        "n_pairs": len(pairs),
+        "k": k,
+        "horizon": horizon,
+        "margin": margin,
+        "base": args.base,
+        "use_gold": use_gold,
+        "skips": dict(skips),
+        "src": dict(src_counts),
+        "judge": os.environ.get("ALBEDO_JUDGE_EVALUATOR_MODEL", "z-ai/glm-5.2"),
+    }
+    save_dpo_pairs(dpo_pairs_path(args), pairs, meta)
+    return pairs
+
+
+def init_king_generator(args: argparse.Namespace, tokenizer):
+    """Single-process vLLM (tensor parallel) over the frozen king."""
+    if args.no_vllm:
+        model = load_causal(args.base, qlora=False, dtype=__import__("torch").bfloat16)
+        model.eval()
+
+        class _T:
+            def __init__(self, m):
+                self.model = m
+                self.llm = None
+                self.vllm_generation = None
+
+        holder = _T(model)
+        return holder, make_generate_many(holder, tokenizer, args, lora=True)
+
+    from vllm import LLM
+
+    max_len = min(int(args.max_prompt) + min(2048, int(args.max_completion)), 32768)
+    print(
+        f"vLLM king generator  model={args.base} tp={args.vllm_tp} "
+        f"mem={args.vllm_mem} max_model_len={max_len}",
+        flush=True,
+    )
+    kw = dict(
+        model=args.base,
+        tokenizer=args.base,
+        tensor_parallel_size=max(1, int(args.vllm_tp)),
+        gpu_memory_utilization=float(args.vllm_mem),
+        trust_remote_code=False,
+        dtype="bfloat16",
+        max_model_len=max_len,
+    )
+    try:
+        llm = LLM(**kw, enable_prefix_caching=True)
+    except TypeError:
+        llm = LLM(**kw)
+
+    class _T:
+        def __init__(self, engine):
+            self.model = None
+            self.llm = engine
+            self.vllm_generation = None
+
+    holder = _T(llm)
+    return holder, make_generate_many(holder, tokenizer, args, lora=True)
 
 
 # ── model I/O ────────────────────────────────────────────────────────────────
@@ -1853,6 +2239,7 @@ def make_generate_many(trainer, tokenizer, args: argparse.Namespace, *, lora: bo
         return n_local
 
     def generate_many(message_lists: list[list[dict]]) -> list[str]:
+        generate_many.last_ids = []
         # Empty local batch is valid; skip only when every rank has nothing
         # (vLLM TP generate is a collective and must stay aligned).
         if _world_n(len(message_lists)) == 0:
@@ -1883,6 +2270,7 @@ def make_generate_many(trainer, tokenizer, args: argparse.Namespace, *, lora: bo
                     pass
                 _free_cuda()
                 raise
+            generate_many.last_ids = [_id_list(c) for c in completion_ids]
             return [tokenizer.decode(c or [], skip_special_tokens=True) for c in completion_ids]
         llm = getattr(trainer, "llm", None)
         if llm is not None:
@@ -1901,6 +2289,7 @@ def make_generate_many(trainer, tokenizer, args: argparse.Namespace, *, lora: bo
                 except Exception:
                     pass
             outs = llm.generate(prompts, sp, use_tqdm=False)
+            generate_many.last_ids = [_id_list(getattr(o.outputs[0], "token_ids", None)) for o in outs]
             return [o.outputs[0].text for o in outs]
         import torch
 
@@ -1908,6 +2297,7 @@ def make_generate_many(trainer, tokenizer, args: argparse.Namespace, *, lora: bo
         was_training = model.training
         model.eval()
         out_text: list[str] = []
+        id_rows: list[list[int]] = []
         device = next(model.parameters()).device
         adapter_ctx = (
             model.disable_adapter()
@@ -1927,13 +2317,15 @@ def make_generate_many(trainer, tokenizer, args: argparse.Namespace, *, lora: bo
                     do_sample=True,
                     eos_token_id=QWEN3_IM_END_TOKEN_ID,
                 )
-                out_text.append(
-                    tokenizer.decode(gen[0, ids["input_ids"].shape[1] :], skip_special_tokens=True)
-                )
+                new_ids = gen[0, ids["input_ids"].shape[1] :].tolist()
+                id_rows.append(_id_list(new_ids))
+                out_text.append(tokenizer.decode(new_ids, skip_special_tokens=True))
         if was_training:
             model.train()
+        generate_many.last_ids = id_rows
         return out_text
 
+    generate_many.last_ids = []
     return generate_many
 
 
@@ -2681,19 +3073,22 @@ def local_eval_from_checkpoint(args: argparse.Namespace) -> None:
 
 def train(args: argparse.Namespace) -> None:
     global GENERATE_MANY, TRAIN_HORIZON
+    import gc
+
     import torch
     from datasets import Dataset
     from peft import LoraConfig
     from transformers import AutoTokenizer, TrainerCallback
-    from trl import GRPOConfig, GRPOTrainer
+    from trl import DPOConfig, DPOTrainer
+
+    TRAIN_HORIZON = args.train_horizon
+    pairs_file = dpo_pairs_path(args)
+    world = _world_size()
 
     class _FreeCuda(TrainerCallback):
         def on_step_end(self, *args, **kwargs):
-            import gc
             gc.collect()
             torch.cuda.empty_cache()
-
-    eval_at = parse_eval_at(args.eval_at, args.steps)
 
     class _MergeSubmit(TrainerCallback):
         def __init__(self, base: str):
@@ -2709,81 +3104,64 @@ def train(args: argparse.Namespace) -> None:
                 print(f"submit merge @ step {step} failed: {exc}", flush=True)
             _dist_barrier()
 
-    class _LocalEval(TrainerCallback):
-        def __init__(
-            self,
-            eval_rows: list[dict],
-            at: set[int],
-            n: int,
-            out: str,
-            seed: int,
-            king_turns: list[list[str]],
-        ):
-            super().__init__()
-            self.rows = eval_rows
-            self.eval_at = at
-            self.n = n
-            self.out = out
-            self.seed = seed
-            self.king_turns = king_turns
+    if args.build_dpo or (not pairs_file.exists() and not args.dpo_data):
+        if world > 1:
+            raise SystemExit(
+                "DPO pair build must be a single process (vLLM tensor-parallel). "
+                "Run: python train.py --build-dpo --base <king> --out <dir> "
+                "--vllm-tp 8 --vllm-mem 0.90"
+            )
+        rows = load_prompts(args)
+        tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        print(
+            f"building DPO pairs from king={args.base}  n={len(rows)}  "
+            f"k={args.num_generations} horizon={TRAIN_HORIZON} margin={args.dpo_margin}",
+            flush=True,
+        )
+        holder, generate_many = init_king_generator(args, tokenizer)
+        GENERATE_MANY = generate_many
+        try:
+            pairs = build_dpo_pairs(args, rows, generate_many)
+        finally:
+            GENERATE_MANY = None
+            del holder
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        if args.build_dpo:
+            print(f"build-only done  pairs={len(pairs)}  file={pairs_file}", flush=True)
+            return
 
-        def on_step_end(self, cb_args, state, control, **kwargs):
-            if state.global_step not in self.eval_at:
-                return
-            if GENERATE_MANY is None:
-                return
-            try:
-                report = run_local_eval(
-                    rows=self.rows,
-                    generate_many=GENERATE_MANY,
-                    horizon=None,
-                    n=self.n,
-                    step=state.global_step,
-                    seed=self.seed,
-                    king_turns=self.king_turns,
-                )
-                if _rank() == 0:
-                    print(report, flush=True)
-                    Path(self.out).mkdir(parents=True, exist_ok=True)
-                    (Path(self.out) / f"local_eval_step{state.global_step}.txt").write_text(
-                        report + "\n"
-                    )
-            except Exception as exc:
-                print(f"local eval @ step {state.global_step} failed: {exc}", flush=True)
-            _dist_barrier()
+    if not pairs_file.exists():
+        raise SystemExit(f"missing DPO dataset {pairs_file} — run --build-dpo first")
+    pairs = load_dpo_pairs(pairs_file)
+    if not pairs:
+        raise SystemExit(f"no usable pairs in {pairs_file}")
+    if _rank() == 0:
+        print(
+            f"DPO train  pairs={len(pairs)}  file={pairs_file}  "
+            f"lr={args.lr} beta={args.beta} steps={args.steps}",
+            flush=True,
+        )
+        src = Counter(f"{r.get('chosen_src')}>{r.get('rejected_src')}" for r in pairs)
+        print(f"  pair sources {dict(src)}", flush=True)
 
-    rows = load_prompts(args)
-    ds = Dataset.from_list(samples_for_trl(rows))
+    ds = Dataset.from_list(
+        [{"prompt": r["prompt"], "chosen": r["chosen"], "rejected": r["rejected"]} for r in pairs]
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
-    world = max(1, int(os.environ.get("WORLD_SIZE", "1")))
-    gens = args.num_generations
-    per_device = args.batch
-    if (per_device * world) % gens != 0:
-        per_device = max(1, gens // world)
-        print(f"adjusted --batch → {per_device} so {per_device}*{world} % {gens} == 0", flush=True)
-
-    rewards = list(REWARD_FUNCS)
-    if args.judge:
-        rewards.append(judge_reward)
-
     qlora = args.qlora
-    if qlora and not args.no_vllm:
-        print("warning: QLoRA + vLLM is fragile; prefer bf16 LoRA on 8×80GB", flush=True)
-
-    TRAIN_HORIZON = args.train_horizon
-    if args.judge and not (
-        os.environ.get("OPENROUTER_API_KEY") or os.environ.get("ALBEDO_JUDGE_OPENROUTER_API_KEY")
-    ):
-        print("warning: --judge set but OPENROUTER_API_KEY is empty; judge reward will be 0", flush=True)
     print(
-        f"loading {args.base} qlora={qlora}  train_horizon={TRAIN_HORIZON} "
-        f"eval_horizon={HORIZON_STRATA} eval_at={sorted(eval_at)} save_steps={args.save_steps} "
-        f"lr={args.lr} beta={args.beta} judge={args.judge}",
+        f"loading {args.base} qlora={qlora}  DPO  train_horizon(label)={TRAIN_HORIZON} "
+        f"save_steps={args.save_steps} lr={args.lr} beta={args.beta}",
         flush=True,
     )
     model = load_causal(args.base, qlora=qlora, dtype=torch.bfloat16)
@@ -2798,14 +3176,12 @@ def train(args: argparse.Namespace) -> None:
         target_parameters=packed or None,
     )
 
-    cfg = GRPOConfig(**_accepted(GRPOConfig, dict(
+    max_len = min(int(args.max_prompt) + min(2048, int(args.max_completion)), 20480)
+    cfg = DPOConfig(**_accepted(DPOConfig, dict(
         output_dir=args.out,
         learning_rate=args.lr,
-        per_device_train_batch_size=per_device,
+        per_device_train_batch_size=args.batch,
         gradient_accumulation_steps=args.grad_accum,
-        num_generations=gens,
-        max_completion_length=args.max_completion,
-        max_prompt_length=args.max_prompt,
         num_train_epochs=args.epochs,
         max_steps=args.steps,
         logging_steps=1,
@@ -2815,118 +3191,46 @@ def train(args: argparse.Namespace) -> None:
         remove_unused_columns=False,
         report_to=args.report_to,
         beta=args.beta,
-        temperature=EVAL_TEMPERATURE,
-        top_p=EVAL_TOP_P,
-        top_k=EVAL_TOP_K,
-        use_vllm=not args.no_vllm,
-        vllm_mode=args.vllm_mode,
-        vllm_gpu_memory_utilization=args.vllm_mem,
-        vllm_tensor_parallel_size=args.vllm_tp,
-        vllm_enable_sleep_mode=TRAIN_HORIZON <= 1,
-        chat_template_kwargs={"enable_thinking": True},
-        generation_kwargs=(
-            {"stop_token_ids": [QWEN3_IM_END_TOKEN_ID]}
-            if not args.no_vllm
-            else {"eos_token_id": [QWEN3_IM_END_TOKEN_ID]}
-        ),
-        scale_rewards="group",
-        loss_type="dapo",
+        max_length=max_len,
+        max_prompt_length=args.max_prompt,
+        max_completion_length=min(2048, int(args.max_completion)),
         disable_dropout=True,
-        mask_truncated_completions=True,
-        log_completions=not args.quiet,
-        disable_tqdm=args.quiet,
         max_grad_norm=1.0,
         warmup_ratio=0.03,
         lr_scheduler_type="cosine",
         save_only_model=True,
         ddp_timeout=14400,
+        dataset_num_proc=1,
+        loss_type="sigmoid",
+        padding_free=False,
+        generate_during_eval=False,
         model_init_kwargs={"torch_dtype": torch.bfloat16, "trust_remote_code": False},
     )))
 
-    local_eval_cb = _LocalEval(rows, eval_at, args.eval_samples, args.out, args.seed, [])
-    trainer = GRPOTrainer(**_accepted(GRPOTrainer, dict(
+    trainer = DPOTrainer(**_accepted(DPOTrainer, dict(
         model=model,
-        reward_funcs=rewards,
+        ref_model=None,
         args=cfg,
         train_dataset=ds,
         processing_class=tokenizer,
         peft_config=peft,
-        callbacks=[
-            _FreeCuda(),
-            _MergeSubmit(args.base),
-            local_eval_cb,
-        ],
+        callbacks=[_FreeCuda(), _MergeSubmit(args.base)],
     )))
-    GENERATE_MANY = make_generate_many(trainer, tokenizer, args)
-    eval_subset = select_eval_rows(rows, args.eval_samples, args.seed)
-    eval_horizons = assign_eval_horizons(eval_subset)
-    king_cache = Path(args.out) / "king_eval_rollouts.json"
-    king_turns: list[list[str]] | None = None
-    if king_cache.exists():
-        try:
-            payload = json.loads(king_cache.read_text())
-            if (
-                int(payload.get("n") or 0) == len(eval_subset)
-                and int(payload.get("seed") or -1) == int(args.seed)
-                and str(payload.get("base") or "") == str(args.base)
-                and isinstance(payload.get("turns"), list)
-                and len(payload["turns"]) == len(eval_subset)
-            ):
-                king_turns = payload["turns"]
-                if _rank() == 0:
-                    print(f"loaded cached king rollouts {king_cache}", flush=True)
-        except Exception as exc:
-            print(f"king cache unreadable ({exc}); re-rolling", flush=True)
-            king_turns = None
-    if king_turns is None:
-        if _rank() == 0:
-            print(
-                "rolling live king on eval prefixes (vLLM still has CXXV base; LoRA has not been synced)",
-                flush=True,
-            )
-        king_turns = rollout_eval_distributed(eval_subset, GENERATE_MANY, horizons=eval_horizons)
-        if _rank() == 0:
-            king_cache.parent.mkdir(parents=True, exist_ok=True)
-            king_cache.write_text(
-                json.dumps(
-                    {
-                        "base": args.base,
-                        "seed": args.seed,
-                        "n": len(eval_subset),
-                        "horizons": eval_horizons,
-                        "turns": king_turns,
-                    }
-                )
-            )
-            print(f"wrote king rollouts {king_cache}  n={len(king_turns)}", flush=True)
-        _dist_barrier()
-    local_eval_cb.king_turns = king_turns
     trainer.train()
     trainer.save_model(args.out)
     tokenizer.save_pretrained(args.out)
-    if GENERATE_MANY is not None and args.steps not in eval_at:
-        try:
-            report = run_local_eval(
-                rows=rows,
-                generate_many=GENERATE_MANY,
-                horizon=None,
-                n=args.eval_samples,
-                step=f"final-{args.steps}",
-                seed=args.seed,
-                king_turns=king_turns,
-            )
-            if _rank() == 0:
-                print(report, flush=True)
-                (Path(args.out) / f"local_eval_step{args.steps}.txt").write_text(report + "\n")
-        except Exception as exc:
-            print(f"final local eval failed: {exc}", flush=True)
-        _dist_barrier()
     submit = Path(args.out) / "submit"
     try:
         export_checkpoint(args.out, str(submit), args.base)
     except Exception as exc:
         print(
             f"auto-export failed ({exc}); run: python train.py --export {args.out} ./submit --base {args.base}",
+            flush=True,
+        )
+    if _rank() == 0:
+        print(
+            f"DPO done. SN97 eval: python train.py --local-eval {args.out}/checkpoint-{args.steps} "
+            f"--base {args.base} --out {args.out}",
             flush=True,
         )
 
@@ -2989,16 +3293,18 @@ def self_test() -> None:
     assert s_gold["total"] > 0.5 and s_gold["verify"] == 1.0 and s_gold["action"] == 1.0, s_gold
     assert s_gold["total"] > s_one["total"], (s_gold, s_one)
 
-    global GENERATE_MANY, TRAIN_HORIZON, _ROLL_KEY, _ROLL_TURNS
+    global GENERATE_MANY, TRAIN_HORIZON, _ROLL_KEY, _ROLL_TURNS, _STITCHED_TURNS, _ROLL_EXTRA_IDS
     fake_calls: list[int] = []
+    _STITCHED_TURNS = None
 
     def fake_many(message_lists):
         fake_calls.append(len(message_lists))
+        fake_many.last_ids = [[30, 31, QWEN3_IM_END_TOKEN_ID] for _ in message_lists]
         return [_turn("cat src/parse.py")] * len(message_lists)
 
     GENERATE_MANY = fake_many
     TRAIN_HORIZON = 3
-    _ROLL_KEY, _ROLL_TURNS = None, []
+    _ROLL_KEY, _ROLL_TURNS, _ROLL_EXTRA_IDS = None, [], []
     rolled = _batch_turns(
         [_turn("ls src")],
         prompts=[[{"role": "user", "content": "fix parse.py"}]],
@@ -3008,6 +3314,35 @@ def self_test() -> None:
     assert first_command(rolled[0][0]) == "ls src"
     assert first_command(rolled[0][1]) == "cat src/parse.py"
     assert fake_calls == [1, 1], fake_calls
+    assert _ROLL_EXTRA_IDS[0][0] == [30, 31, QWEN3_IM_END_TOKEN_ID], _ROLL_EXTRA_IDS
+
+    class _Tok:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_k):
+            out = "".join(f"{m['role']}:{m['content']};" for m in messages)
+            if add_generation_prompt:
+                out += "assistant:"
+            return out
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [((ord(c) % 40) + 1) for c in (text or "x")]}
+
+    t1_ids = [10, 11, 12, QWEN3_IM_END_TOKEN_ID]
+    stitched, env = extend_completion_with_turns(
+        prompt=[{"role": "user", "content": "fix parse.py"}],
+        t1_ids=t1_ids,
+        turns=[_turn("ls src"), _turn("cat src/parse.py")],
+        extra_ids=[[20, 21, QWEN3_IM_END_TOKEN_ID]],
+        observations=["obs1"],
+        tokenizer=_Tok(),
+        max_tokens=500,
+    )
+    assert stitched[:4] == t1_ids, stitched[:8]
+    assert env[:4] == [1, 1, 1, 1], env[:8]
+    assert 0 in env and env[-1] == 1, env
+    assert len(stitched) == len(env) > len(t1_ids)
+    _STITCHED_TURNS = [["cached-a"], ["cached-b"]]
+    assert _batch_turns(["x", "y"]) == [["cached-a"], ["cached-b"]]
+    _STITCHED_TURNS = None
     fake_calls.clear()
     TRAIN_HORIZON = 2
     _ROLL_KEY, _ROLL_TURNS = None, []
@@ -3024,7 +3359,7 @@ def self_test() -> None:
     assert ver_seq[0] == 1.0, ver_seq
     GENERATE_MANY = None
     TRAIN_HORIZON = 1
-    _ROLL_KEY, _ROLL_TURNS = None, []
+    _ROLL_KEY, _ROLL_TURNS, _STITCHED_TURNS = None, [], None
 
     demo_trained = summarize_scores([s_one])
     demo_gold = summarize_scores([s_gold])
@@ -3207,17 +3542,33 @@ def self_test() -> None:
     assert "model.language_model.layers.0.mlp.gate" not in picked
     assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in packed
     assert all("visual" not in n for n in picked + packed)
+
+    def _t(cmd: str) -> str:
+        return f"<think>\nlook\n</think>\n\n```bash\n{cmd}\n```"
+
+    sample = {
+        "prompt": [{"role": "user", "content": "fix parse.py"}],
+        "phase": "pre_edit",
+        "instance_id": "demo",
+    }
+    good_c = {"turns": [_t("sed -i s/a/b/ src/parse.py"), _t("pytest")], "src": "gold", "score": 1.4, "glm": 1.3}
+    bad_c = {"turns": [_t("ls"), _t("ls")], "src": "king", "score": 0.4, "glm": 0.3}
+    pair = pick_dpo_pair(sample, [good_c, bad_c], margin=0.15)
+    assert pair and pair["chosen_src"] == "gold" and pair["rejected_src"] == "king", pair
+    assert pair["chosen"][0]["role"] == "assistant"
+    assert pick_dpo_pair(sample, [good_c, {**bad_c, "score": 1.35}], margin=0.15) is None
+    assert pick_dpo_pair(sample, [good_c], margin=0.15) is None
     print("self-test ok")
 
 
 # ── cli ──────────────────────────────────────────────────────────────────────
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Albedo SN97 RFT (GRPO) — single script")
+    p = argparse.ArgumentParser(description="Albedo SN97 DPO — king rollouts + GLM-5.2 pairs")
     p.add_argument("--base", default=GENESIS_REPO, help="HF repo or local dir (prefer the live king)")
     p.add_argument("--data", default="", help="prepared dataset root (mini-coder/… shards); else stream HF")
-    p.add_argument("--out", default="./albedo-rft")
-    p.add_argument("--num-prompts", type=int, default=4096)
+    p.add_argument("--out", default="./run-dpo")
+    p.add_argument("--num-prompts", type=int, default=2048)
     p.add_argument("--seed", type=int, default=97)
     p.add_argument("--lora-r", type=int, default=32)
     p.add_argument(
@@ -3226,33 +3577,42 @@ def build_parser() -> argparse.ArgumentParser:
         default=8,
         help="LoRA every Nth MoE expert (8 → 32/256). 1 is all experts and will OOM.",
     )
-    p.add_argument("--qlora", action="store_true", help="4-bit QLoRA (default is bf16 LoRA; 35B fits on 8×80GB)")
-    p.add_argument("--lr", type=float, default=1e-5, help="1e-5 after the 5e-6 run stayed at CXXV")
-    p.add_argument("--beta", type=float, default=0.04, help="GRPO KL")
+    p.add_argument("--qlora", action="store_true", help="4-bit QLoRA (default is bf16 LoRA)")
+    p.add_argument("--lr", type=float, default=5e-6, help="DPO lr (lower than GRPO; 5e-6 on the king)")
+    p.add_argument("--beta", type=float, default=0.1, help="DPO KL coefficient")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--grad-accum", type=int, default=8)
-    p.add_argument("--num-generations", type=int, default=8)
+    p.add_argument("--num-generations", type=int, default=4, help="king rollouts per prefix when building pairs")
     p.add_argument("--max-prompt", type=int, default=16384)
     p.add_argument("--max-completion", type=int, default=EVAL_MAX_NEW_TOKENS)
-    p.add_argument("--epochs", type=float, default=1.0)
-    p.add_argument("--steps", type=int, default=50)
+    p.add_argument("--epochs", type=float, default=2.0)
+    p.add_argument("--steps", type=int, default=100)
     p.add_argument("--save-steps", type=int, default=25)
     p.add_argument("--report-to", default="none")
-    p.add_argument("--judge", action="store_true", help="GLM-5.2 OpenRouter judge on the full rollout (needs OPENROUTER_API_KEY)")
+    p.add_argument("--judge", action="store_true", help="unused (GLM-5.2 always scores DPO pairs)")
     p.add_argument("--no-vllm", action="store_true")
     p.add_argument("--vllm-mode", default="colocate", choices=("colocate", "server"))
-    p.add_argument("--vllm-mem", type=float, default=0.40, help="raise vs 1-turn; extra-turn KV needs headroom")
-    p.add_argument("--vllm-tp", type=int, default=1)
+    p.add_argument("--vllm-mem", type=float, default=0.90, help="pair-build vLLM only (no DDP replica)")
+    p.add_argument("--vllm-tp", type=int, default=8)
     p.add_argument("--horizon", type=int, default=16, help="unused for SN97 local eval (always 12/16 strata)")
-    p.add_argument("--train-horizon", type=int, default=8, help="on-policy turns scored in GRPO + GLM judge")
+    p.add_argument(
+        "--train-horizon",
+        type=int,
+        default=8,
+        help="king/gold rollout length scored by GLM when building pairs",
+    )
+    p.add_argument("--dpo-margin", type=float, default=DPO_MARGIN, help="min GLM gap to keep a pair")
+    p.add_argument("--dpo-data", default="", help="existing dpo_pairs.jsonl (skip pair build)")
+    p.add_argument("--build-dpo", action="store_true", help="roll king + GLM, save pairs, exit")
+    p.add_argument("--no-gold", action="store_true", help="king-vs-king pairs only (no gold teacher candidate)")
     p.add_argument("--eval-samples", type=int, default=32, help="prefixes for SN97 local eval (subnet uses 100)")
     p.add_argument(
         "--eval-at",
         default="auto",
-        help="comma-separated steps for SN97 local eval, or 'auto' = every 50 steps",
+        help="unused during DPO (run --local-eval on a checkpoint)",
     )
     p.add_argument("--local-eval", default="", help="score a checkpoint (adapter dir or merged) with SN97 local eval")
-    p.add_argument("--quiet", action="store_true", help="no completion dumps or tqdm; one metrics line per step")
+    p.add_argument("--quiet", action="store_true", help="less logging during DPO")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="load prompts and print the mix, then exit")
     p.add_argument("--export", nargs=2, metavar=("ADAPTER", "OUT"), help="merge LoRA + pin genesis metadata")

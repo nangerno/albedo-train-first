@@ -8,6 +8,7 @@ venv/
 
 # Training runs, checkpoints, merged submit models
 run-*/
+run-dpo/
 run-judge/
 albedo-rft/
 checkpoint-*/
@@ -24,6 +25,11 @@ optimizer.pt
 rng_state.pth
 scheduler.pt
 training_args.bin
+
+# DPO pair dumps live under --out (gitignored). Keep them on disk; do not commit.
+dpo_pairs.jsonl
+dpo_pairs.meta.json
+dpo_pairs*.jsonl
 
 # Local eval / prompt cache
 king_eval_rollouts.json

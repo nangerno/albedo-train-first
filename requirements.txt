@@ -1,0 +1,12 @@
+trl>=0.24
+peft
+bitsandbytes
+accelerate
+datasets
+transformers
+vllm
+httpx
+pyarrow
+huggingface_hub
+safetensors
+torch
