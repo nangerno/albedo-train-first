@@ -22,7 +22,9 @@ Pipeline (offline DPO, not GRPO):
     export OPENROUTER_API_KEY=...   # GLM-5.2 pair scoring + SN97 local eval
 
     python train.py --self-test
-    python train.py --build-dpo --base <king> --out ./run-dpo --vllm-tp 8 --vllm-mem 0.90
+    # Dataset on chosen GPUs (vLLM). Does not DPO.
+    CUDA_VISIBLE_DEVICES=0,1,2,3 python train.py --build-dpo --gpus 0,1,2,3 --out ./run-dpo --base <king>
+    # Train only — requires dpo_pairs.jsonl, no king rollouts / no vLLM.
     accelerate launch --num_processes 8 train.py --dpo-data ./run-dpo/dpo_pairs.jsonl --base <king> --out ./run-dpo --no-vllm
     python train.py --local-eval ./run-dpo/checkpoint-100 --base <king>
     python train.py --export ./run-dpo/checkpoint-100 ./submit --base <base>
@@ -1952,6 +1954,88 @@ def init_king_generator(args: argparse.Namespace, tokenizer):
     return holder, make_generate_many(holder, tokenizer, args, lora=True)
 
 
+def apply_cuda_devices(gpus: str) -> None:
+    """Pin --build-dpo to a GPU set. Must run before vLLM / torch CUDA init."""
+    text = (gpus or "").strip().replace(" ", "")
+    if not text:
+        return
+    os.environ["CUDA_VISIBLE_DEVICES"] = text
+    print(f"CUDA_VISIBLE_DEVICES={os.environ['CUDA_VISIBLE_DEVICES']}", flush=True)
+
+
+def resolve_vllm_tp(args: argparse.Namespace) -> int:
+    requested = int(getattr(args, "vllm_tp", 0) or 0)
+    gpus = str(getattr(args, "gpus", "") or "").strip()
+    if gpus:
+        n_vis = len([x for x in gpus.split(",") if x.strip() != ""])
+    else:
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        if vis.strip():
+            n_vis = len([x for x in vis.split(",") if x.strip() != ""])
+        else:
+            n_vis = 0
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    n_vis = int(torch.cuda.device_count())
+            except Exception:
+                n_vis = 0
+    n_vis = max(1, n_vis)
+    if requested <= 0:
+        return n_vis
+    if requested > n_vis:
+        print(f"warning: --vllm-tp {requested} > visible GPUs {n_vis}; using {n_vis}", flush=True)
+        return n_vis
+    return requested
+
+
+def build_dpo(args: argparse.Namespace) -> None:
+    """Roll frozen king on preferred GPUs, GLM-5.2 labels, save jsonl. No DPO."""
+    global GENERATE_MANY, TRAIN_HORIZON
+    import gc
+
+    apply_cuda_devices(str(getattr(args, "gpus", "") or ""))
+    args.vllm_tp = resolve_vllm_tp(args)
+    TRAIN_HORIZON = args.train_horizon
+    pairs_file = dpo_pairs_path(args)
+    if _world_size() > 1:
+        raise SystemExit(
+            "DPO pair build must be a single process (vLLM tensor-parallel), not accelerate. "
+            "Example: CUDA_VISIBLE_DEVICES=0,1,2,3 python train.py --build-dpo --gpus 0,1,2,3 "
+            f"--out {args.out} --vllm-mem 0.90"
+        )
+    rows = load_prompts(args)
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+    print(
+        f"building DPO pairs from king={args.base}  n={len(rows)}  "
+        f"k={args.num_generations} horizon={TRAIN_HORIZON} margin={args.dpo_margin} "
+        f"gpus={os.environ.get('CUDA_VISIBLE_DEVICES', 'all')} tp={args.vllm_tp} → {pairs_file}",
+        flush=True,
+    )
+    holder, generate_many = init_king_generator(args, tokenizer)
+    GENERATE_MANY = generate_many
+    try:
+        pairs = build_dpo_pairs(args, rows, generate_many)
+    finally:
+        GENERATE_MANY = None
+        del holder
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    print(f"build-only done  pairs={len(pairs)}  file={pairs_file}", flush=True)
+
+
 # ── model I/O ────────────────────────────────────────────────────────────────
 
 _LINEAR_ATTN_LEAVES = (".in_proj_qkv", ".in_proj_z", ".in_proj_b", ".in_proj_a", ".out_proj")
@@ -3083,7 +3167,13 @@ def train(args: argparse.Namespace) -> None:
 
     TRAIN_HORIZON = args.train_horizon
     pairs_file = dpo_pairs_path(args)
-    world = _world_size()
+    if not pairs_file.exists():
+        raise SystemExit(
+            f"missing DPO dataset {pairs_file}\n"
+            "Train never rolls the king. Build first on the generation GPUs:\n"
+            "  CUDA_VISIBLE_DEVICES=0,1,2,3 python train.py --build-dpo --gpus 0,1,2,3 "
+            f"--out {args.out} --base {args.base}"
+        )
 
     class _FreeCuda(TrainerCallback):
         def on_step_end(self, *args, **kwargs):
@@ -3104,39 +3194,6 @@ def train(args: argparse.Namespace) -> None:
                 print(f"submit merge @ step {step} failed: {exc}", flush=True)
             _dist_barrier()
 
-    if args.build_dpo or (not pairs_file.exists() and not args.dpo_data):
-        if world > 1:
-            raise SystemExit(
-                "DPO pair build must be a single process (vLLM tensor-parallel). "
-                "Run: python train.py --build-dpo --base <king> --out <dir> "
-                "--vllm-tp 8 --vllm-mem 0.90"
-            )
-        rows = load_prompts(args)
-        tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
-        tokenizer.padding_side = "left"
-        print(
-            f"building DPO pairs from king={args.base}  n={len(rows)}  "
-            f"k={args.num_generations} horizon={TRAIN_HORIZON} margin={args.dpo_margin}",
-            flush=True,
-        )
-        holder, generate_many = init_king_generator(args, tokenizer)
-        GENERATE_MANY = generate_many
-        try:
-            pairs = build_dpo_pairs(args, rows, generate_many)
-        finally:
-            GENERATE_MANY = None
-            del holder
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        if args.build_dpo:
-            print(f"build-only done  pairs={len(pairs)}  file={pairs_file}", flush=True)
-            return
-
-    if not pairs_file.exists():
-        raise SystemExit(f"missing DPO dataset {pairs_file} — run --build-dpo first")
     pairs = load_dpo_pairs(pairs_file)
     if not pairs:
         raise SystemExit(f"no usable pairs in {pairs_file}")
@@ -3593,7 +3650,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-vllm", action="store_true")
     p.add_argument("--vllm-mode", default="colocate", choices=("colocate", "server"))
     p.add_argument("--vllm-mem", type=float, default=0.90, help="pair-build vLLM only (no DDP replica)")
-    p.add_argument("--vllm-tp", type=int, default=8)
+    p.add_argument(
+        "--gpus",
+        default="",
+        help="CUDA devices for --build-dpo only, e.g. 0,1,2,3 (also sets CUDA_VISIBLE_DEVICES)",
+    )
+    p.add_argument(
+        "--vllm-tp",
+        type=int,
+        default=0,
+        help="vLLM tensor parallel for --build-dpo; 0 = one shard per visible GPU",
+    )
     p.add_argument("--horizon", type=int, default=16, help="unused for SN97 local eval (always 12/16 strata)")
     p.add_argument(
         "--train-horizon",
@@ -3602,8 +3669,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="king/gold rollout length scored by GLM when building pairs",
     )
     p.add_argument("--dpo-margin", type=float, default=DPO_MARGIN, help="min GLM gap to keep a pair")
-    p.add_argument("--dpo-data", default="", help="existing dpo_pairs.jsonl (skip pair build)")
-    p.add_argument("--build-dpo", action="store_true", help="roll king + GLM, save pairs, exit")
+    p.add_argument("--dpo-data", default="", help="pre-built dpo_pairs.jsonl (required for train)")
+    p.add_argument("--build-dpo", action="store_true", help="build pairs on --gpus and exit (no DPO)")
     p.add_argument("--no-gold", action="store_true", help="king-vs-king pairs only (no gold teacher candidate)")
     p.add_argument("--eval-samples", type=int, default=32, help="prefixes for SN97 local eval (subnet uses 100)")
     p.add_argument(
@@ -3636,6 +3703,9 @@ def main() -> None:
         return
     if args.dry_run:
         load_prompts(args)
+        return
+    if args.build_dpo:
+        build_dpo(args)
         return
     train(args)
 

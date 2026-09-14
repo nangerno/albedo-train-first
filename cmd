@@ -1,14 +1,15 @@
-# Stage 1 (single process, 8 GPUs for vLLM): roll CXXV, GLM-5.2 labels, save pairs.
-# Stage 2 (accelerate 8): DPO LoRA on those pairs. OPENROUTER_API_KEY required for stage 1 + local-eval.
+# 1) Build pairs on the GPUs you want (single process, vLLM + GLM).
+#    GPUS=0,1,2,3  ./start-build.sh
 # export OPENROUTER_API_KEY=...
-
 python train.py --build-dpo \
   --base dendriteholdings/albedo-qwen3.6-35b-king-CXXV \
   --out ./run-dpo \
-  --vllm-tp 8 --vllm-mem 0.90 \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --vllm-mem 0.90 \
   --num-prompts 2048 --num-generations 4 \
   --train-horizon 8 --dpo-margin 0.15
 
+# 2) Train only from that jsonl (no king rollout, no OpenRouter).
 accelerate launch --num_processes 8 train.py \
   --base dendriteholdings/albedo-qwen3.6-35b-king-CXXV \
   --out ./run-dpo \
